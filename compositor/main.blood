@@ -78,12 +78,23 @@ fn serve(host_path: str, path: str, screenshot: str, click: str, debug: bool) ne
     let changed = true
     let frames: u64 = 0
     let pending = scripted_click(click)
+    let next_order: u32 = 1
+    let open_windows: u64 = 0
+    let shown_focus = Target { client: 0, surface: 0 }
+    let shown_maximized = Target { client: 0, surface: 0 }
     let started = Sys.time(0)
     loop {
+        keep_window_focus(clients, mut seat, mut open_windows)
+        if seat.window != shown_focus || seat.maximized != shown_maximized {
+            shown_focus = seat.window
+            shown_maximized = seat.maximized
+            changed = true
+        }
+        // Sizes and focus go to the windows even while no buffer is free.
+        arrange(mut clients, seat.window, seat.maximized, mut next_order)
         if changed && free_buffer(host) is .Some(i) {
-            arrange(mut clients)
             let pixels = buffer_pixels(host, i)
-            compose(clients, pixels)
+            compose(clients, seat.window, pixels)
             present(mut host, i)
             changed = false
             frames += 1

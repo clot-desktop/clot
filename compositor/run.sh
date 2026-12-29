@@ -15,6 +15,9 @@ while [ ! -S "$dir/wayland-0" ]; do
     sleep 0.1
 done
 export WAYLAND_DISPLAY="$dir/wayland-0"
+# Apps opened from inside must not fall back to the outer desktop.
+export QT_QPA_PLATFORM=wayland
+unset DISPLAY
 for piece in wallpaper "" "$@"; do
     "$clot" $piece &
     pids="$pids $!"

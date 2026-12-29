@@ -4,6 +4,19 @@ namespace wm
 struct Surface {
     id: u32
     role: u32 = 0
+    xdg: u32 = 0
+    toplevel: u32 = 0
+    committed: bool = false
+    /// When the window was first seen, which is its place in the tiling.
+    order: u32 = 0
+    geometry_x: u32 = 0
+    geometry_y: u32 = 0
+    focused_sent: bool = false
+    /// The app asked us to draw its title bar.
+    decorated: bool = false
+    /// Covered by a maximized window.
+    hidden: bool = false
+    title: str = ""
     layer: u32 = 0
     anchor: u32 = 0
     want_width: u32 = 0
@@ -32,6 +45,61 @@ const BOTTOM: u32 = 2
 const LEFT: u32 = 4
 const RIGHT: u32 = 8
 const LAYERS: u32 = 4
+/// Space around windows, and the frame drawn inside it.
+const GAP: u32 = 6
+const BORDER: u32 = 2
+const FOCUSED: u32 = 0xdc1f3a
+const UNFOCUSED: u32 = 0x262626
+
+/// A rectangle on the screen.
+@derive(Copy)
+struct Area { x: u32, y: u32, width: u32, height: u32 }
+
+/// Master and stack: one window fills the space; with more, the first keeps the left half
+/// and the rest share the right one. `top` is where the space below the bars begins.
+fn tile(index: u32, count: u32, top: u32) -> Area {
+    let full = less(HEIGHT, top)
+    let area = if count < 2 {
+        Area { x: 0, y: top, width: WIDTH, height: full }
+    } else if index == 0 {
+        Area { x: 0, y: top, width: WIDTH / 2, height: full }
+    } else {
+        let each = full / (count - 1)
+        Area { x: WIDTH / 2, y: top + (index - 1) * each, width: WIDTH / 2, height: each }
+    }
+    Area { x: area.x + GAP, y: area.y + GAP, width: less(area.width, GAP * 2), height: less(area.height, GAP * 2) }
+}
+
+/// The height that bars take at the top.
+fn reserved_top(clients: Vec<Client>) -> u32 {
+    let reserved: u32 = 0
+    for c in clients {
+        for sf in c.surfaces {
+            if sf.mapped && sf.role != 0 && reserves(sf.exclusive) && sf.exclusive > reserved { reserved = sf.exclusive }
+        }
+    }
+    reserved
+}
+
+/// The windows that want a place, oldest first, as their `order` numbers.
+fn window_orders(clients: Vec<Client>) -> Vec<u32> {
+    let orders: Vec<u32> = []
+    for c in clients {
+        for sf in c.surfaces {
+            if sf.toplevel != 0 && sf.order != 0 { orders.push(sf.order) }
+        }
+    }
+    orders.sort()
+    orders
+}
+
+fn place_of(orders: Vec<u32>, order: u32) -> u32 {
+    let place: u32 = 0
+    for i in 0..orders.len() {
+        if orders[i] < order { place += 1 }
+    }
+    place
+}
 
 fn min(a: u32, b: u32) -> u32 {
     if a < b { a } else { b }
@@ -82,44 +150,113 @@ fn position(sf: Surface, reserved: u32) -> (u32, u32) {
     (x, y)
 }
 
-fn arrange(mut clients: Vec<Client>) {
-    let reserved: u32 = 0
-    for c in clients {
-        for sf in c.surfaces {
-            if sf.mapped && reserves(sf.exclusive) && sf.exclusive > reserved { reserved = sf.exclusive }
-        }
-    }
+/// Positions every surface and tells each window its size and whether it has the keyboard.
+fn arrange(mut clients: Vec<Client>, focused: Target, maximized: Target, mut next_order: u32) {
     for c in mut clients {
         for sf in mut c.surfaces {
-            let (x, y) = position(sf, reserved)
-            sf.x = x
-            sf.y = y
+            if sf.toplevel != 0 && sf.committed && sf.order == 0 {
+                sf.order = next_order
+                next_order += 1
+            }
         }
     }
-}
-
-/// Paints everything, lower layers first.
-fn compose(clients: Vec<Client>, screen: u64) needs { std.Unsafe } {
-    for i in 0..(WIDTH * HEIGHT).to_u64() { write_word(screen, i, BACKGROUND) }
-    for layer in 0..LAYERS {
-        for c in clients {
-            for sf in c.surfaces {
-                if sf.mapped && sf.layer == layer { paint(sf, screen) }
+    let reserved = reserved_top(clients)
+    let orders = window_orders(clients)
+    for c in mut clients {
+        for sf in mut c.surfaces {
+            if sf.toplevel != 0 && sf.order != 0 {
+                let big = maximized.client == c.id && maximized.surface == sf.id
+                sf.hidden = maximized.client != 0 && !big
+                let frame = if big { tile(0, 1, reserved) } else { tile(place_of(orders, sf.order), orders.len().to_u32(), reserved) }
+                let title: u32 = if sf.decorated { TITLE } else { 0 }
+                let area = Area { x: frame.x, y: frame.y + title, width: frame.width, height: less(frame.height, title) }
+                sf.x = area.x
+                sf.y = area.y
+                let active = focused.client == c.id && focused.surface == sf.id
+                if area.width != sf.sent_width || area.height != sf.sent_height || active != sf.focused_sent {
+                    configure_window(mut c.out, sf.toplevel, sf.xdg, area, active)
+                    sf.sent_width = area.width
+                    sf.sent_height = area.height
+                    sf.focused_sent = active
+                }
+            } else if sf.role != 0 {
+                let (x, y) = position(sf, reserved)
+                sf.x = x
+                sf.y = y
             }
         }
     }
 }
 
-fn paint(sf: Surface, screen: u64) needs { std.Unsafe } {
-    let width = min(sf.width, less(WIDTH, sf.x))
-    let height = min(sf.height, less(HEIGHT, sf.y))
+/// `xdg_toplevel.configure` with the maximized (and maybe activated) state, then
+/// `xdg_surface.configure`.
+fn configure_window(mut out: std.bytes.Bytes, toplevel: u32, xdg: u32, area: Area, active: bool) {
+    if active {
+        message(mut out, toplevel, 0, [area.width, area.height, 8, 1, 4])
+    } else {
+        message(mut out, toplevel, 0, [area.width, area.height, 4, 1])
+    }
+    message(mut out, xdg, 0, [1])
+}
+
+/// Paints everything: wallpaper, windows, then bars and menus.
+fn compose(clients: Vec<Client>, focused: Target, screen: u64) needs { std.Unsafe } {
+    fill(screen, Area { x: 0, y: 0, width: WIDTH, height: HEIGHT }, BACKGROUND)
+    paint_layer(clients, 0, screen)
+    for c in clients {
+        for sf in c.surfaces {
+            if sf.mapped && sf.toplevel != 0 && !sf.hidden { paint_window(sf, focused.client == c.id && focused.surface == sf.id, screen) }
+        }
+    }
+    for layer in 1..LAYERS { paint_layer(clients, layer, screen) }
+}
+
+fn paint_layer(clients: Vec<Client>, layer: u32, screen: u64) needs { std.Unsafe } {
+    for c in clients {
+        for sf in c.surfaces {
+            if sf.mapped && sf.role != 0 && sf.layer == layer {
+                paint(sf, Area { x: sf.x, y: sf.y, width: sf.width, height: sf.height }, 0, 0, screen)
+            }
+        }
+    }
+}
+
+fn paint_window(sf: Surface, focused: bool, screen: u64) needs { std.Unsafe } {
+    let area = Area { x: sf.x, y: sf.y, width: sf.sent_width, height: sf.sent_height }
+    let title: u32 = if sf.decorated { TITLE } else { 0 }
+    let frame = Area { x: less(area.x, BORDER), y: less(area.y, title + BORDER), width: area.width + BORDER * 2, height: area.height + title + BORDER * 2 }
+    fill(screen, frame, if focused { FOCUSED } else { UNFOCUSED })
+    fill(screen, area, BACKGROUND)
+    paint(sf, area, sf.geometry_x, sf.geometry_y, screen)
+    if sf.decorated { draw_title(sf, focused, screen) }
+}
+
+fn fill(screen: u64, area: Area, color: u32) needs { std.Unsafe } {
+    for y in area.y..min(area.y + area.height, HEIGHT) {
+        let row = (y * WIDTH).to_u64()
+        for x in area.x..min(area.x + area.width, WIDTH) { write_word(screen, row + x.to_u64(), color) }
+    }
+}
+
+/// Copies a surface into `area`, starting at (`from_x`, `from_y`) inside it.
+fn paint(sf: Surface, area: Area, from_x: u32, from_y: u32, screen: u64) needs { std.Unsafe } {
+    let width = min(min(area.width, less(sf.width, from_x)), less(WIDTH, area.x))
+    let height = min(min(area.height, less(sf.height, from_y)), less(HEIGHT, area.y))
     for y in 0..height {
-        let row = ((sf.y + y) * WIDTH + sf.x).to_u64()
-        let from = (y * sf.width).to_u64()
+        let row = ((area.y + y) * WIDTH + area.x).to_u64()
+        let from = ((from_y + y) * sf.width + from_x).to_u64()
         for x in 0..width {
             write_word(screen, row + x.to_u64(), sf.pixels[from + x.to_u64()])
         }
     }
+}
+
+test "one window fills the space and more share it" {
+    assert tile(0, 1, 30).width == WIDTH - GAP * 2
+    assert tile(0, 1, 30).y == 30 + GAP
+    assert tile(0, 2, 30).width == WIDTH / 2 - GAP * 2
+    assert tile(1, 2, 30).x == WIDTH / 2 + GAP
+    assert tile(2, 3, 30).y == 30 + (HEIGHT - 30) / 2 + GAP
 }
 
 test "the bar spans the top and pushes the rest down" {

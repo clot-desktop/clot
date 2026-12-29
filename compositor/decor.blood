@@ -1,0 +1,159 @@
+/// Title bars: the Clot mark as icon, the window's name in a dot font, and two buttons.
+namespace wm
+
+const TITLE: u32 = 26
+const BUTTON_WIDTH: u32 = 28
+const BAR_COLOR: u32 = 0x0a0a0a
+const TEXT: u32 = 0xf2f2f2
+const DIM_TEXT: u32 = 0x8a8a8a
+
+/// What is under a point of a title bar.
+const BAR: u32 = 1
+const MAXIMIZE: u32 = 2
+const CLOSE: u32 = 3
+
+/// The seven rows of a 5x7 letter, the leftmost dot in bit 16.
+fn glyph(c: u32) -> [u32; 7] {
+    match c {
+        'a' => [0, 0, 14, 1, 15, 17, 15],
+        'b' => [16, 16, 30, 17, 17, 17, 30],
+        'c' => [0, 0, 14, 16, 16, 16, 14],
+        'd' => [1, 1, 15, 17, 17, 17, 15],
+        'e' => [0, 0, 14, 17, 31, 16, 14],
+        'f' => [6, 8, 28, 8, 8, 8, 8],
+        'g' => [0, 0, 15, 17, 15, 1, 14],
+        'h' => [16, 16, 30, 17, 17, 17, 17],
+        'i' => [4, 0, 12, 4, 4, 4, 14],
+        'j' => [2, 0, 6, 2, 2, 18, 12],
+        'k' => [16, 16, 18, 20, 24, 20, 18],
+        'l' => [12, 4, 4, 4, 4, 4, 14],
+        'm' => [0, 0, 26, 21, 21, 21, 21],
+        'n' => [0, 0, 30, 17, 17, 17, 17],
+        'o' => [0, 0, 14, 17, 17, 17, 14],
+        'p' => [0, 0, 30, 17, 30, 16, 16],
+        'q' => [0, 0, 15, 17, 15, 1, 1],
+        'r' => [0, 0, 22, 24, 16, 16, 16],
+        's' => [0, 0, 15, 16, 14, 1, 30],
+        't' => [8, 8, 28, 8, 8, 8, 6],
+        'u' => [0, 0, 17, 17, 17, 19, 13],
+        'v' => [0, 0, 17, 17, 17, 10, 4],
+        'w' => [0, 0, 17, 17, 21, 21, 10],
+        'x' => [0, 0, 17, 10, 4, 10, 17],
+        'y' => [0, 0, 17, 17, 15, 1, 14],
+        'z' => [0, 0, 31, 2, 4, 8, 31],
+        '0' => [14, 17, 19, 21, 25, 17, 14],
+        '1' => [4, 12, 4, 4, 4, 4, 14],
+        '2' => [14, 17, 1, 2, 4, 8, 31],
+        '3' => [30, 1, 1, 14, 1, 1, 30],
+        '4' => [2, 6, 10, 18, 31, 2, 2],
+        '5' => [31, 16, 30, 1, 1, 17, 14],
+        '6' => [6, 8, 16, 30, 17, 17, 14],
+        '7' => [31, 1, 2, 4, 8, 8, 8],
+        '8' => [14, 17, 17, 14, 17, 17, 14],
+        '9' => [14, 17, 17, 15, 1, 2, 12],
+        '-' => [0, 0, 0, 31, 0, 0, 0],
+        '.' => [0, 0, 0, 0, 0, 12, 12],
+        ':' => [0, 12, 12, 0, 12, 12, 0],
+        '/' => [1, 1, 2, 4, 8, 16, 16],
+        '~' => [0, 0, 8, 21, 2, 0, 0],
+        '_' => [0, 0, 0, 0, 0, 0, 31],
+        '(' => [2, 4, 8, 8, 8, 4, 2],
+        ')' => [8, 4, 2, 2, 2, 4, 8],
+        '@' => [14, 17, 23, 21, 23, 16, 14],
+        _ => [0, 0, 0, 0, 0, 0, 0],
+    }
+}
+
+/// The font has lowercase only: capitals and Spanish accents map to it.
+fn plain(c: u32) -> u32 {
+    if c >= 'A' && c <= 'Z' {
+        c + 32
+    } else if c == 'á' || c == 'Á' {
+        'a'
+    } else if c == 'é' || c == 'É' {
+        'e'
+    } else if c == 'í' || c == 'Í' {
+        'i'
+    } else if c == 'ó' || c == 'Ó' {
+        'o'
+    } else if c == 'ú' || c == 'Ú' {
+        'u'
+    } else if c == 'ñ' || c == 'Ñ' {
+        'n'
+    } else {
+        c
+    }
+}
+
+/// Writes `text` with two pixel dots, stopping before `limit`.
+fn draw_text(screen: u64, x: u32, y: u32, limit: u32, text: str, color: u32) needs { std.Unsafe } {
+    let at = x
+    for c in text.chars() {
+        if at + 10 > limit { return }
+        let rows = glyph(plain(c))
+        for row in 0..7 {
+            let bits = rows[row]
+            let mask: u32 = 16
+            for col in 0..5 {
+                if bits / mask % 2 == 1 {
+                    fill(screen, Area { x: at + col.to_u32() * 2, y: y + row.to_u32() * 2, width: 2, height: 2 }, color)
+                }
+                mask /= 2
+            }
+        }
+        at += 12
+    }
+}
+
+/// The title bar sits on top of the window's own area.
+fn draw_title(sf: Surface, focused: bool, screen: u64) needs { std.Unsafe } {
+    let top = less(sf.y, TITLE)
+    fill(screen, Area { x: sf.x, y: top, width: sf.sent_width, height: TITLE }, BAR_COLOR)
+    let color = if focused { TEXT } else { DIM_TEXT }
+    // The mark: a lit blood cell.
+    let mark: [u32; 7] = [14, 27, 23, 31, 31, 31, 14]
+    for row in 0..7 {
+        let mask: u32 = 16
+        for col in 0..5 {
+            if mark[row] / mask % 2 == 1 {
+                fill(screen, Area { x: sf.x + 8 + col.to_u32() * 2, y: top + 6 + row.to_u32() * 2, width: 2, height: 2 }, FOCUSED)
+            }
+            mask /= 2
+        }
+    }
+    let buttons = less(sf.x + sf.sent_width, BUTTON_WIDTH * 2)
+    draw_text(screen, sf.x + 26, top + 6, less(buttons, 6), sf.title, color)
+    // Maximize: a hollow square.
+    fill(screen, Area { x: buttons + 9, y: top + 8, width: 10, height: 10 }, color)
+    fill(screen, Area { x: buttons + 11, y: top + 10, width: 6, height: 6 }, BAR_COLOR)
+    // Close: a cross.
+    let close = buttons + BUTTON_WIDTH
+    for i in 0..5 {
+        let d = i.to_u32() * 2
+        fill(screen, Area { x: close + 9 + d, y: top + 8 + d, width: 2, height: 2 }, FOCUSED)
+        fill(screen, Area { x: close + 17 - d, y: top + 8 + d, width: 2, height: 2 }, FOCUSED)
+    }
+}
+
+/// Which part of `sf`'s title bar is at the point, 0 for none.
+fn title_part(sf: Surface, x: u32, y: u32) -> u32 {
+    if !sf.decorated || sf.hidden || !sf.mapped { return 0 }
+    if x < sf.x || x >= sf.x + sf.sent_width || y >= sf.y || y + TITLE < sf.y { return 0 }
+    let right = sf.x + sf.sent_width
+    if x >= less(right, BUTTON_WIDTH) {
+        CLOSE
+    } else if x >= less(right, BUTTON_WIDTH * 2) {
+        MAXIMIZE
+    } else {
+        BAR
+    }
+}
+
+test "title bar parts" {
+    let w = Surface { id: 1, toplevel: 2, decorated: true, mapped: true, x: 10, y: 60, sent_width: 200, title: "t", frames: [], pixels: [] }
+    assert title_part(w, 20, 40) == BAR
+    assert title_part(w, 200, 40) == CLOSE
+    assert title_part(w, 170, 40) == MAXIMIZE
+    assert title_part(w, 20, 70) == 0
+    assert plain('Ñ') == 'n'
+}

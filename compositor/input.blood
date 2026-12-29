@@ -12,6 +12,8 @@ struct Seat {
     time: u32 = 0
     pointer: Target = Target { client: 0, surface: 0 }
     keys: Target = Target { client: 0, surface: 0 }
+    window: Target = Target { client: 0, surface: 0 }
+    maximized: Target = Target { client: 0, surface: 0 }
     keymap_fd: i32 = -1
     keymap_size: u32 = 0
     depressed: u32 = 0
@@ -28,14 +30,29 @@ fn send_keymap(mut c: Client, seat: Seat, s: Scratch) needs { Sys, std.Unsafe } 
     if !send_with_fd(c.fd, s, words.view_of(), seat.keymap_fd) { c.alive = false }
 }
 
-/// The topmost mapped surface under the point, in screen pixels.
+fn hit(sf: Surface, x: u32, y: u32) -> bool {
+    if sf.hidden { return false }
+    let width = if sf.toplevel != 0 { sf.sent_width } else { sf.width }
+    let height = if sf.toplevel != 0 { sf.sent_height } else { sf.height }
+    sf.mapped && x >= sf.x && x < sf.x + width && y >= sf.y && y < sf.y + height
+}
+
+/// The topmost mapped surface under the point, in the order they are painted.
 fn surface_at(clients: Vec<Client>, x: u32, y: u32) -> Target {
     let found = Target { client: 0, surface: 0 }
     for layer in 0..LAYERS {
         for c in clients {
             for sf in c.surfaces {
-                if sf.mapped && sf.layer == layer && x >= sf.x && x < sf.x + sf.width && y >= sf.y && y < sf.y + sf.height {
-                    found = Target { client: c.id, surface: sf.id }
+                if sf.role != 0 && sf.layer == layer && hit(sf, x, y) { found = Target { client: c.id, surface: sf.id } }
+            }
+        }
+        // Windows sit just above the wallpaper.
+        if layer == 0 {
+            for c in clients {
+                for sf in c.surfaces {
+                    if sf.toplevel != 0 && hit(sf, x, y) { found = Target { client: c.id, surface: sf.id } }
+                    // A title bar is the compositor's: no app gets the pointer there.
+                    if sf.toplevel != 0 && title_part(sf, x, y) != 0 { found = Target { client: 0, surface: 0 } }
                 }
             }
         }
@@ -43,22 +60,88 @@ fn surface_at(clients: Vec<Client>, x: u32, y: u32) -> Target {
     found
 }
 
-/// The surface that asked for the keyboard, the newest one if several did.
-fn wants_keyboard(clients: Vec<Client>) -> Target {
-    let found = Target { client: 0, surface: 0 }
-    for c in clients {
-        for sf in c.surfaces {
-            if sf.mapped && sf.interactive { found = Target { client: c.id, surface: sf.id } }
+/// The mapped windows, oldest first.
+fn windows(clients: Vec<Client>) -> Vec<Target> {
+    let found: Vec<Target> = []
+    for order in window_orders(clients) {
+        for c in clients {
+            for sf in c.surfaces {
+                if sf.order == order && sf.mapped { found.push(Target { client: c.id, surface: sf.id }) }
+            }
         }
     }
     found
+}
+
+/// Keeps a window focused: a newly mapped one, or the last when the focused one closes.
+fn keep_window_focus(clients: Vec<Client>, mut seat: Seat, mut seen: u64) {
+    let open = windows(clients)
+    let still = false
+    let big = false
+    for w in open {
+        if w == seat.window { still = true }
+        if w == seat.maximized { big = true }
+    }
+    // A new window or a closed one ends the maximized view.
+    if !big || open.len() > seen { seat.maximized = Target { client: 0, surface: 0 } }
+    if open.len() > seen || (!still && !open.is_empty()) {
+        seat.window = open[open.len() - 1]
+    } else if !still {
+        seat.window = Target { client: 0, surface: 0 }
+    }
+    seen = open.len()
+}
+
+/// A layer surface that asked for the keyboard comes first, then the focused window.
+fn wants_keyboard(clients: Vec<Client>, window: Target) -> Target {
+    let found = window
+    for c in clients {
+        for sf in c.surfaces {
+            if sf.mapped && sf.role != 0 && sf.interactive { found = Target { client: c.id, surface: sf.id } }
+        }
+    }
+    found
+}
+
+/// Asks the app to close the window that is on `surface`.
+fn close_window(mut c: Client, surface: u32) {
+    for i in 0..c.surfaces.len() {
+        if c.surfaces[i].id == surface && c.surfaces[i].toplevel != 0 {
+            let toplevel = c.surfaces[i].toplevel
+            message(mut c.out, toplevel, 1, [])
+        }
+    }
+}
+
+/// Alt+J moves the focus, Alt+Q closes the focused window. True if the key was ours.
+fn shortcut(mut clients: Vec<Client>, mut seat: Seat, key: u32) -> bool {
+    // Mod1 is bit 3; keys are Linux evdev codes.
+    if seat.depressed / 8 % 2 != 1 { return false }
+    if key == 36 {
+        let open = windows(clients)
+        if open.is_empty() { return true }
+        let next: u64 = 0
+        for i in 0..open.len() {
+            if open[i] == seat.window { next = (i + 1) % open.len() }
+        }
+        seat.window = open[next]
+        seat.maximized = Target { client: 0, surface: 0 }
+        true
+    } else if key == 16 {
+        for c in mut clients {
+            if c.id == seat.window.client { close_window(mut c, seat.window.surface) }
+        }
+        true
+    } else {
+        false
+    }
 }
 
 /// Position of the pointer relative to a surface, in the protocol's 24.8 fixed point.
 fn local(c: Client, surface: u32, seat: Seat) -> (u32, u32) {
     for sf in c.surfaces {
         if sf.id == surface {
-            return (less(seat.x, sf.x * 256), less(seat.y, sf.y * 256))
+            return (less(seat.x, sf.x * 256) + sf.geometry_x * 256, less(seat.y, sf.y * 256) + sf.geometry_y * 256)
         }
     }
     (0, 0)
@@ -87,7 +170,7 @@ fn pointer_moved(mut clients: Vec<Client>, mut seat: Seat) {
 }
 
 fn focus_keyboard(mut clients: Vec<Client>, mut seat: Seat) {
-    let target = wants_keyboard(clients)
+    let target = wants_keyboard(clients, seat.window)
     if target == seat.keys { return }
     seat.serial += 1
     for c in mut clients {
@@ -106,9 +189,43 @@ fn focus_keyboard(mut clients: Vec<Client>, mut seat: Seat) {
 
 fn button(mut clients: Vec<Client>, mut seat: Seat, code: u32, state: u32) {
     seat.serial += 1
+    // A left press on a title bar is ours, not the app's.
+    if code == 0x110 && state == 1 && seat.pointer.client == 0 {
+        title_click(mut clients, mut seat)
+        return
+    }
+    // A click on a window focuses it.
+    if state == 1 {
+        for w in windows(clients) {
+            if w == seat.pointer { seat.window = w }
+        }
+    }
     for c in mut clients {
         if c.id == seat.pointer.client && c.pointer != 0 {
             message(mut c.out, c.pointer, 3, [seat.serial, seat.time, code, state])
+        }
+    }
+}
+
+fn title_click(mut clients: Vec<Client>, mut seat: Seat) {
+    let target = Target { client: 0, surface: 0 }
+    let part: u32 = 0
+    for c in clients {
+        for sf in c.surfaces {
+            let found = title_part(sf, seat.x / 256, seat.y / 256)
+            if found != 0 {
+                target = Target { client: c.id, surface: sf.id }
+                part = found
+            }
+        }
+    }
+    if part == 0 { return }
+    seat.window = target
+    if part == MAXIMIZE {
+        seat.maximized = if seat.maximized == target { Target { client: 0, surface: 0 } } else { target }
+    } else if part == CLOSE {
+        for c in mut clients {
+            if c.id == target.client { close_window(mut c, target.surface) }
         }
     }
 }
@@ -154,6 +271,7 @@ fn input(mut clients: Vec<Client>, mut seat: Seat, mut fds: Vec<i32>, s: Scratch
         fds = rest
         for c in mut clients { send_keymap(mut c, seat, s) }
     } else if m.opcode == 3 {
+        if a[3] == 1 && shortcut(mut clients, mut seat, a[2]) { return }
         seat.serial += 1
         for c in mut clients {
             if c.id == seat.keys.client && c.keyboard != 0 {
@@ -175,8 +293,8 @@ fn input(mut clients: Vec<Client>, mut seat: Seat, mut fds: Vec<i32>, s: Scratch
 
 test "the topmost surface gets the pointer" {
     let c = Client { id: 7, fd: -1, out: std.bytes.Bytes.new() }
-    c.surfaces.push(Surface { id: 1, layer: 0, width: 960, height: 540, mapped: true, frames: [], pixels: [] })
-    c.surfaces.push(Surface { id: 2, layer: 2, width: 960, height: 30, mapped: true, frames: [], pixels: [] })
+    c.surfaces.push(Surface { id: 1, role: 1, layer: 0, width: 960, height: 540, mapped: true, frames: [], pixels: [] })
+    c.surfaces.push(Surface { id: 2, role: 2, layer: 2, width: 960, height: 30, mapped: true, frames: [], pixels: [] })
     let clients: Vec<Client> = []
     clients.push(move c)
     assert surface_at(clients, 10, 10).surface == 2

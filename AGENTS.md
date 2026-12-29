@@ -104,6 +104,13 @@ which produces an `EVENT_TICK`.
 - The `screenshot` argument shows what the compositor composed, not what the host window
   displays. A frozen window looks fine there: check the frame count too.
 
+- Qt apps (Konsole was the test) need `wl_output`, `wl_shm.format` events, `wl_region` and
+  `wl_shm_pool.resize`; keep the pool's descriptor to remap it. Server-side decorations
+  through `zxdg_decoration_manager_v1` keep the app from drawing a title bar.
+- Iterating `c.surfaces` while `c` comes from `for c in mut clients` can be refused
+  (`live_view`): move the loop into a `fn(mut c: Client)`.
+- An untyped list literal in a `for` needs a type: bind it first, `let a: [u32; 3] = [..]`.
+
 ## Testing notifications
 
 Inside the `dbus-run-session` below, start `./clot notify`, then use `notify-send`.
