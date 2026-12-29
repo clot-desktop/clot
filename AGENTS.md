@@ -88,7 +88,12 @@ which produces an `EVENT_TICK`.
   with `std.ffi.MutPtr.from_raw` under `std.Unsafe` to read memory.
 - `std.os.Fd` is linear: `defer std.os.close_quiet(move fd)` right after opening it, or every
   `?` afterwards is rejected with `linear_not_consumed`.
-- A Wayland server built only this way has served a real client: see `compositor/`.
+- A linear value cannot be parked in an `Option` with `std.mem.replace`. Get the descriptor
+  first, then run the loop that uses it in the same scope.
+- `provide` inside an ordinary function body can be refused (`unsupported construct`):
+  declare `needs` instead.
+- A Wayland server built only this way serves a real client, nested in a window: see
+  `compositor/`.
 
 ## Testing notifications
 

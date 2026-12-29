@@ -1,31 +1,10 @@
-/// Spike: a Wayland server in Blood alone. It accepts one client, hands it a layer surface,
-/// receives its shared memory and saves the first frame as a PPM image.
+/// A Wayland compositor experiment in Blood alone. It shows its screen in a window of the
+/// running desktop and serves one client with a layer surface.
 namespace wm
 
-extern service Sys {
-    fn recvmsg(fd: i32, mut msg: MsgHdr, flags: i32) -> i64 = "recvmsg"
-    fn malloc(size: u64) -> u64 = "malloc"
-    fn mmap(addr: u64, len: u64, prot: i32, flags: i32, fd: i32, offset: i64) -> u64 = "mmap"
-}
-
-/// `struct msghdr` of the Linux C library.
-@repr(C) @derive(Copy)
-struct MsgHdr {
-    name: u64
-    namelen: u32
-    pad: u32
-    iov: u64
-    iovlen: u64
-    control: u64
-    controllen: u64
-    flags: u32
-    pad2: u32
-}
-
-const WIDTH: u32 = 640
-const HEIGHT: u32 = 360
-const DATA_SIZE: u64 = 65536
-const CONTROL_SIZE: u64 = 512
+const WIDTH: u32 = 960
+const HEIGHT: u32 = 540
+const BACKGROUND: u32 = 0x191919
 
 // What each object id the client creates stands for.
 const DISPLAY: u32 = 1
@@ -37,175 +16,276 @@ const SURFACE: u32 = 6
 const LAYER_SURFACE: u32 = 7
 const POOL: u32 = 8
 const BUFFER: u32 = 9
+const CALLBACK: u32 = 10
+
+/// Shared memory of the client. It is unmapped once the pool and its buffer are both gone.
+@derive(Copy)
+struct Pool { address: u64, size: u64, buffers: u32, destroyed: bool }
 
 @derive(Copy)
-struct Buffer { address: u64, offset: u32, width: u32, height: u32, stride: u32 }
+struct Buffer { pool: u32, offset: u32, width: u32, height: u32, stride: u32 }
 
 struct Server {
-    kinds: Map<u32, u32>
-    pools: Map<u32, u64>
-    buffers: Map<u32, Buffer>
-    fds: Vec<i32>
-    words: Vec<u32>
+    kinds: Map<u32, u32> = Map.new()
+    pools: Map<u32, Pool> = Map.new()
+    buffers: Map<u32, Buffer> = Map.new()
+    words: Vec<u32> = []
+    fds: Vec<i32> = []
+    frames: Vec<u32> = []
+    out: std.bytes.Bytes
     attached: u32 = 0
     layer: u32 = 0
+    wanted_width: u32 = 0
+    wanted_height: u32 = 0
     configured: bool = false
-    saved: bool = false
-    out: std.bytes.Bytes
 }
 
-/// One event: header, then 32-bit arguments.
-fn event(mut out: std.bytes.Bytes, object: u32, opcode: u32, args: [u32]) {
-    out.push_u32_le(object)
-    out.push_u32_le((8 + args.len().to_u32() * 4) * 65536 + opcode)
-    for a in args { out.push_u32_le(a) }
-}
-
-/// `wl_registry.global`, whose second argument is a padded, NUL-terminated string.
+/// `wl_registry.global`.
 fn global(mut out: std.bytes.Bytes, registry: u32, name: u32, interface: str, version: u32) {
-    let length = interface.len().to_u32() + 1
-    let padded = (length + 3) / 4 * 4
     out.push_u32_le(registry)
-    out.push_u32_le((8 + 4 + 4 + padded + 4) * 65536)
+    out.push_u32_le((8 + 4 + 4 + padded(interface) + 4) * 65536)
     out.push_u32_le(name)
-    out.push_u32_le(length)
-    out.push_str(interface)
-    for _ in interface.len().to_u32()..padded { out.push_byte(0) }
+    push_string(mut out, interface)
     out.push_u32_le(version)
 }
 
-fn read_word(address: u64, index: u64) -> u32 needs { std.Unsafe } {
-    std.ffi.MutPtr.from_raw<u32>(address).read_at(index)
+/// Forgets an object and tells the client its id is free again.
+fn forget(mut s: Server, id: u32) {
+    let _ = s.kinds.remove(id)
+    message(mut s.out, DISPLAY, 1, [id])
 }
 
-/// Saves the pixels of an ARGB buffer as a binary PPM.
-fn save(buffer: Buffer, path: str) needs { std.Unsafe, std.sys.Fs } fails { std.sys.IoError } {
-    let image = std.bytes.Bytes.new()
-    image.push_str("P6\n${buffer.width} ${buffer.height}\n255\n")
-    for y in 0..buffer.height {
-        let row = buffer.address + buffer.offset.to_u64() + y.to_u64() * buffer.stride.to_u64()
-        for x in 0..buffer.width {
-            let pixel = read_word(row, x.to_u64())
-            image.push_byte((pixel / 65536 % 256).to_u8())
-            image.push_byte((pixel / 256 % 256).to_u8())
-            image.push_byte((pixel % 256).to_u8())
+fn release_pool(mut s: Server, id: u32) needs { Sys } {
+    if s.pools.lookup(id) is .Some(pool) {
+        if pool.destroyed && pool.buffers == 0 {
+            let _ = Sys.munmap(pool.address, pool.size)
+            let _ = s.pools.remove(id)
         }
     }
-    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move image))?
 }
 
-/// Handles one request from the client. `a` are its arguments.
-fn request(mut s: Server, object: u32, opcode: u32, a: [u32], out_path: str) needs { Sys, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
-    let kind = s.kinds.lookup(object) ?? 0
-    if kind == DISPLAY && opcode == 0 {
-        event(mut s.out, a[0], 0, [0])
-        event(mut s.out, DISPLAY, 1, [a[0]])
-    } else if kind == DISPLAY && opcode == 1 {
+/// Copies the client's pixels to the top left of the screen.
+fn blit(screen: u64, source: u64, buffer: Buffer) needs { std.Unsafe } {
+    let width = if buffer.width < WIDTH { buffer.width } else { WIDTH }
+    let height = if buffer.height < HEIGHT { buffer.height } else { HEIGHT }
+    for y in 0..height {
+        let from = source + buffer.offset.to_u64() + y.to_u64() * buffer.stride.to_u64()
+        let row = (y * WIDTH).to_u64()
+        for x in 0..width {
+            write_word(screen, row + x.to_u64(), read_word(from, x.to_u64()))
+        }
+    }
+}
+
+/// Handles one request from the client.
+fn request(mut s: Server, mut host: Host, m: Message) needs { Sys, std.Unsafe } {
+    let kind = s.kinds.lookup(m.object) ?? 0
+    let a = m.args.view_of()
+    if kind == DISPLAY && m.opcode == 0 {
+        message(mut s.out, a[0], 0, [0])
+        message(mut s.out, DISPLAY, 1, [a[0]])
+    } else if kind == DISPLAY && m.opcode == 1 {
         s.kinds.insert(a[0], REGISTRY)
         global(mut s.out, a[0], 1, "wl_compositor", 6)
         global(mut s.out, a[0], 2, "wl_shm", 1)
         global(mut s.out, a[0], 3, "zwlr_layer_shell_v1", 1)
-    } else if kind == REGISTRY && opcode == 0 {
+    } else if kind == REGISTRY && m.opcode == 0 {
         // name, interface string, version, new id: the id is the last word.
         let bound = if a[0] == 1 { COMPOSITOR } else if a[0] == 2 { SHM } else { LAYER_SHELL }
         s.kinds.insert(a[a.len() - 1], bound)
-    } else if kind == COMPOSITOR && opcode == 0 {
+    } else if kind == COMPOSITOR && m.opcode == 0 {
         s.kinds.insert(a[0], SURFACE)
-    } else if kind == LAYER_SHELL && opcode == 0 {
+    } else if kind == LAYER_SHELL && m.opcode == 0 {
         s.kinds.insert(a[0], LAYER_SURFACE)
         s.layer = a[0]
-    } else if kind == SHM && opcode == 0 {
-        // new id and size; the file descriptor travels beside the message.
+    } else if kind == LAYER_SURFACE && m.opcode == 0 {
+        s.wanted_width = a[0]
+        s.wanted_height = a[1]
+    } else if kind == SHM && m.opcode == 0 {
+        if s.fds.is_empty() { return }
         let fd = s.fds[0]
         let rest: Vec<i32> = []
         for i in 1..s.fds.len() { rest.push(s.fds[i]) }
         s.fds = rest
         let address = Sys.mmap(0, a[1].to_u64(), 1, 1, fd, 0)
-        std.sys.Stdio.eprintln("received fd $fd, mapped ${a[1]} bytes")
+        let _ = Sys.close(fd)
         s.kinds.insert(a[0], POOL)
-        s.pools.insert(a[0], address)
-    } else if kind == POOL && opcode == 0 {
-        s.kinds.insert(a[0], BUFFER)
-        let address = s.pools.lookup(object) ?? 0
-        s.buffers.insert(a[0], Buffer { address: address, offset: a[1], width: a[2], height: a[3], stride: a[4] })
-    } else if kind == SURFACE && opcode == 1 {
-        s.attached = a[0]
-    } else if kind == SURFACE && opcode == 6 {
-        if s.buffers.lookup(s.attached) is .Some(buffer) {
-            save(buffer, out_path)?
-            std.sys.Stdio.eprintln("saved a ${buffer.width}x${buffer.height} frame")
-            s.saved = true
-        } else if !s.configured && s.layer != 0 {
-            event(mut s.out, s.layer, 0, [1, WIDTH, HEIGHT])
-            s.configured = true
+        if address != FAILED {
+            s.pools.insert(a[0], Pool { address: address, size: a[1].to_u64(), buffers: 0, destroyed: false })
         }
+    } else if kind == POOL && m.opcode == 0 {
+        s.kinds.insert(a[0], BUFFER)
+        s.buffers.insert(a[0], Buffer { pool: m.object, offset: a[1], width: a[2], height: a[3], stride: a[4] })
+        if s.pools.lookup(m.object) is .Some(pool) {
+            s.pools.insert(m.object, Pool { address: pool.address, size: pool.size, buffers: pool.buffers + 1, destroyed: pool.destroyed })
+        }
+    } else if kind == POOL && m.opcode == 1 {
+        if s.pools.lookup(m.object) is .Some(pool) {
+            s.pools.insert(m.object, Pool { address: pool.address, size: pool.size, buffers: pool.buffers, destroyed: true })
+        }
+        release_pool(mut s, m.object)
+        forget(mut s, m.object)
+    } else if kind == BUFFER && m.opcode == 0 {
+        if s.buffers.remove(m.object) is .Some(buffer) {
+            if s.pools.lookup(buffer.pool) is .Some(pool) {
+                s.pools.insert(buffer.pool, Pool { address: pool.address, size: pool.size, buffers: pool.buffers - 1, destroyed: pool.destroyed })
+                release_pool(mut s, buffer.pool)
+            }
+        }
+        forget(mut s, m.object)
+    } else if kind == SURFACE && m.opcode == 1 {
+        s.attached = a[0]
+    } else if kind == SURFACE && m.opcode == 3 {
+        s.kinds.insert(a[0], CALLBACK)
+        s.frames.push(a[0])
+    } else if kind == SURFACE && m.opcode == 6 {
+        commit(mut s, mut host)
     }
 }
 
-/// Reads what the client sent, keeping any file descriptors. False when it hung up.
-fn receive(mut s: Server, fd: i32, data: u64, control: u64, iov: u64) -> bool needs { Sys, std.Unsafe } {
-    let msg = MsgHdr { name: 0, namelen: 0, pad: 0, iov: iov, iovlen: 1, control: control, controllen: CONTROL_SIZE, flags: 0, pad2: 0 }
-    let got = Sys.recvmsg(fd, mut msg, 0)
-    if got <= 0 { return false }
-    // struct cmsghdr: 64-bit length, level, type, then the descriptors.
-    if msg.controllen >= 16 && read_word(control, 2) == 1 && read_word(control, 3) == 1 {
-        let count = (read_word(control, 0).to_u64() - 16) / 4
-        for i in 0..count { s.fds.push(read_word(control, 4 + i).to_i32()) }
+/// `wl_surface.commit`: configure the surface the first time, then show what it draws.
+fn commit(mut s: Server, mut host: Host) needs { Sys, std.Unsafe } {
+    if s.buffers.lookup(s.attached) is .Some(buffer) {
+        if s.pools.lookup(buffer.pool) is .Some(pool) {
+            blit(host.pixels, pool.address, buffer)
+            host.dirty = true
+        }
+        // The pixels are copied, so the client can have its buffer back.
+        message(mut s.out, s.attached, 0, [])
+        s.attached = 0
+        for callback in s.frames {
+            message(mut s.out, callback, 0, [0])
+            message(mut s.out, DISPLAY, 1, [callback])
+        }
+        s.frames.clear()
+    } else if !s.configured && s.layer != 0 {
+        let width = if s.wanted_width == 0 { WIDTH } else { s.wanted_width }
+        let height = if s.wanted_height == 0 { HEIGHT } else { s.wanted_height }
+        message(mut s.out, s.layer, 0, [1, width, height])
+        s.configured = true
     }
-    for i in 0..got.to_u64() / 4 { s.words.push(read_word(data, i)) }
-    true
 }
 
-fn serve(path: str, out_path: str) needs { Sys, std.Unsafe, std.os.Libc, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.os.Errno } {
+/// Waits until one of the three descriptors has something. Returns a bit per descriptor.
+fn wait(set: u64, host: i32, listener: i32, client: i32) -> u32 needs { Sys, std.Unsafe } {
+    let fds: [i32; 3] = [host, listener, client]
+    for i in 0..3 {
+        // struct pollfd: descriptor, then events (POLLIN) and returned events. -1 is ignored.
+        write_word(set, i * 2, fds[i].to_u32())
+        write_word(set, i * 2 + 1, 1)
+    }
+    if Sys.poll(set, 3, -1) <= 0 { return 0 }
+    let ready: u32 = 0
+    if read_word(set, 1) >= 65536 { ready += 1 }
+    if read_word(set, 3) >= 65536 { ready += 2 }
+    if read_word(set, 5) >= 65536 { ready += 4 }
+    ready
+}
+
+fn serve(host_path: str, path: str, screenshot: str) needs { Sys, std.Unsafe, std.os.Libc, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.os.Errno } {
+    let desktop = std.os.unix_connect(host_path)?
+    defer std.os.close_quiet(move desktop)
+    let host = Host { fd: desktop.borrow().raw_fd(), out: std.bytes.Bytes.new() }
+    let from_host = scratch()
+    if !open_window(mut host, desktop.borrow(), from_host)? {
+        std.sys.Stdio.eprintln("could not open a window on the host compositor")
+        return
+    }
+
     let listener = std.os.unix_listen(path, 1)?
     defer std.os.close_quiet(move listener)
     std.sys.Stdio.eprintln("listening on $path")
+
+    // Paint the empty screen.
+    for i in 0..(WIDTH * HEIGHT).to_u64() { write_word(host.pixels, i, BACKGROUND) }
+
+    let set = Sys.malloc(24)
+    let listen_fd = listener.borrow().raw_fd()
+    // Nothing connected yet: only the window and the listening socket to watch.
+    loop {
+        present(mut host)
+        flush(mut host, desktop.borrow())?
+        if host.closed { return }
+        let ready = wait(set, host.fd, listen_fd, -1)
+        if ready % 2 == 1 && !host_events(mut host, from_host) { return }
+        if ready / 2 % 2 == 1 { break }
+        continue()
+    }
+
     let client = std.os.unix_accept(listener)?
     defer std.os.close_quiet(move client)
-    let data = Sys.malloc(DATA_SIZE)
-    let control = Sys.malloc(CONTROL_SIZE)
-    let iov = Sys.malloc(16)
-    let vector = std.ffi.MutPtr.from_raw<u64>(iov)
-    vector.write_at(0, data)
-    vector.write_at(1, DATA_SIZE)
-
-    let s = Server { kinds: Map.new(), pools: Map.new(), buffers: Map.new(), fds: [], words: [], out: std.bytes.Bytes.new() }
-    s.kinds.insert(1, DISPLAY)
-    let raw = client.borrow().raw_fd()
+    let client_fd = client.borrow().raw_fd()
+    let from_client = scratch()
+    let s = Server { out: std.bytes.Bytes.new() }
+    s.kinds.insert(DISPLAY, DISPLAY)
     loop {
-        if s.saved || !receive(mut s, raw, data, control, iov) { break }
-        let at: u64 = 0
-        loop {
-            if at + 2 > s.words.len() { break }
-            let size = (s.words[at + 1] / 65536 / 4).to_u64()
-            if size < 2 || at + size > s.words.len() { break }
-            let args: Vec<u32> = []
-            for i in at + 2..at + size { args.push(s.words[i]) }
-            request(mut s, s.words[at], s.words[at + 1] % 65536, args, out_path)?
-            at += size
-            continue()
-        }
-        let rest: Vec<u32> = []
-        for i in at..s.words.len() { rest.push(s.words[i]) }
-        s.words = rest
-        if !s.out.is_empty() {
-            std.os.write_all(client, s.out.view_of())?
-            s.out.clear()
+        present(mut host)
+        flush(mut host, desktop.borrow())?
+        if host.closed { break }
+        let ready = wait(set, host.fd, -1, client_fd)
+        if ready % 2 == 1 && !host_events(mut host, from_host) { break }
+        if ready / 4 % 2 == 1 {
+            if !receive(client_fd, from_client, mut s.words, mut s.fds) { break }
+            loop {
+                let .Some(m) = next_message(mut s.words) else { break }
+                request(mut s, mut host, m)
+                continue()
+            }
+            if !s.out.is_empty() {
+                let sent = std.os.Libc.write(client_fd, s.out.view_of())?
+                if sent.to_u64() != s.out.len() { break }
+                s.out.clear()
+            }
+            if !screenshot.is_empty() { save(host.pixels, screenshot)? }
         }
         continue()
     }
 }
 
-/// Usage: wm SOCKET_PATH IMAGE_PATH
+/// Reads and handles what the host sent. False when it hung up.
+fn host_events(mut host: Host, from_host: Scratch) -> bool needs { Sys, std.Unsafe, std.sys.Stdio } {
+    if !receive(host.fd, from_host, mut host.words, mut host.fds) { return false }
+    loop {
+        let .Some(m) = next_message(mut host.words) else { break }
+        host_event(mut host, m)
+        continue()
+    }
+    true
+}
+
+/// Saves the screen as a binary PPM, to check it without looking.
+fn save(screen: u64, path: str) needs { std.Unsafe, std.sys.Fs } fails { std.sys.IoError } {
+    let image = std.bytes.Bytes.new()
+    image.push_str("P6\n$WIDTH $HEIGHT\n255\n")
+    for i in 0..(WIDTH * HEIGHT).to_u64() {
+        let pixel = read_word(screen, i)
+        image.push_byte((pixel / 65536 % 256).to_u8())
+        image.push_byte((pixel / 256 % 256).to_u8())
+        image.push_byte((pixel % 256).to_u8())
+    }
+    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move image))?
+}
+
+/// The host's socket: `WAYLAND_DISPLAY`, relative to `XDG_RUNTIME_DIR` unless absolute.
+fn host_socket() -> Option<str> needs { std.sys.Env } {
+    let display = std.sys.Env.var("WAYLAND_DISPLAY") ?? "wayland-0"
+    if display.starts_with("/") { return .Some(display) }
+    let .Some(dir) = std.sys.Env.var("XDG_RUNTIME_DIR") else { return .None }
+    .Some(std.path.join(dir, display))
+}
+
+/// Usage: wm SOCKET_PATH [SCREENSHOT_PATH]
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         provide { std.os.Libc } {
             provide { std.Unsafe } {
                 provide { Sys } {
                     let args = std.os.args()
-                    if args.len() < 2 { return 2 }
+                    let .Some(host) = host_socket() else { return 2 }
+                    if args.is_empty() { return 2 }
+                    let screenshot = if args.len() > 1 { args[1].clone() } else { "" }
                     try {
-                        serve(args[0], args[1])?
+                        serve(host, args[0], screenshot)?
                         0
                     } catch {
                         _ => 1

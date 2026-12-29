@@ -1,0 +1,117 @@
+/// Our own window inside the running desktop: a small Wayland client of the host compositor.
+namespace wm
+
+// Object ids we create on the host.
+const H_REGISTRY: u32 = 2
+const H_SYNC: u32 = 3
+const H_COMPOSITOR: u32 = 4
+const H_SHM: u32 = 5
+const H_WM_BASE: u32 = 6
+const H_SURFACE: u32 = 7
+const H_XDG_SURFACE: u32 = 8
+const H_TOPLEVEL: u32 = 9
+const H_POOL: u32 = 10
+const H_BUFFER: u32 = 11
+
+struct Host {
+    fd: i32
+    words: Vec<u32> = []
+    fds: Vec<i32> = []
+    out: std.bytes.Bytes
+    pixels: u64 = 0
+    ready: bool = false
+    busy: bool = false
+    dirty: bool = true
+    closed: bool = false
+}
+
+fn bind(mut out: std.bytes.Bytes, name: u32, interface: str, version: u32, id: u32) {
+    out.push_u32_le(H_REGISTRY)
+    out.push_u32_le((8 + 4 + 4 + padded(interface) + 4 + 4) * 65536)
+    out.push_u32_le(name)
+    push_string(mut out, interface)
+    out.push_u32_le(version)
+    out.push_u32_le(id)
+}
+
+fn flush(mut host: Host, socket: std.os.BorrowedFd) needs { std.os.Libc } fails { std.os.Errno } {
+    if host.out.is_empty() { return }
+    let sent = std.os.Libc.write(socket.raw_fd(), host.out.view_of())?
+    if sent.to_u64() == host.out.len() { host.out.clear() } else { host.closed = true }
+}
+
+/// Handles one event from the host compositor.
+fn host_event(mut host: Host, m: Message) needs { std.sys.Stdio } {
+    if m.object == 1 && m.opcode == 0 {
+        let text = read_string(m.args.view_of(), 2)
+        std.sys.Stdio.eprintln("host error on object ${m.args[0]}: $text")
+        host.closed = true
+    } else if m.object == H_REGISTRY && m.opcode == 0 {
+        let interface = read_string(m.args.view_of(), 1)
+        if interface == "wl_compositor" { bind(mut host.out, m.args[0], interface, 4, H_COMPOSITOR) }
+        if interface == "wl_shm" { bind(mut host.out, m.args[0], interface, 1, H_SHM) }
+        if interface == "xdg_wm_base" { bind(mut host.out, m.args[0], interface, 1, H_WM_BASE) }
+    } else if m.object == H_SYNC {
+        // All globals are bound: make the window.
+        message(mut host.out, H_COMPOSITOR, 0, [H_SURFACE])
+        message(mut host.out, H_WM_BASE, 2, [H_XDG_SURFACE, H_SURFACE])
+        message(mut host.out, H_XDG_SURFACE, 1, [H_TOPLEVEL])
+        host.out.push_u32_le(H_TOPLEVEL)
+        host.out.push_u32_le((8 + 4 + padded("Clot compositor")) * 65536 + 2)
+        push_string(mut host.out, "Clot compositor")
+        message(mut host.out, H_SURFACE, 6, [])
+    } else if m.object == H_WM_BASE && m.opcode == 0 {
+        message(mut host.out, H_WM_BASE, 3, [m.args[0]])
+    } else if m.object == H_XDG_SURFACE && m.opcode == 0 {
+        message(mut host.out, H_XDG_SURFACE, 4, [m.args[0]])
+        host.ready = true
+        host.dirty = true
+    } else if m.object == H_TOPLEVEL && m.opcode == 1 {
+        host.closed = true
+    } else if m.object == H_BUFFER && m.opcode == 0 {
+        host.busy = false
+    }
+}
+
+/// Creates the shared framebuffer and asks the host for its globals.
+fn open_window(mut host: Host, socket: std.os.BorrowedFd, s: Scratch) -> bool needs { Sys, std.Unsafe, std.os.Libc, std.sys.Stdio } fails { std.os.Errno } {
+    let size = (WIDTH * HEIGHT * 4).to_u64()
+    let memory = Sys.memfd_create(c"clot-compositor", 1)
+    if memory < 0 || Sys.ftruncate(memory, size.to_i64()) != 0 { return false }
+    host.pixels = Sys.mmap(0, size, 3, 1, memory, 0)
+    if host.pixels == FAILED { return false }
+    message(mut host.out, 1, 1, [H_REGISTRY])
+    message(mut host.out, 1, 0, [H_SYNC])
+    flush(mut host, socket)?
+    // Wait for the globals before using wl_shm.
+    let bound = false
+    loop {
+        if bound || host.closed { break }
+        if !receive(host.fd, s, mut host.words, mut host.fds) { return false }
+        loop {
+            let .Some(m) = next_message(mut host.words) else { break }
+            if m.object == H_SYNC { bound = true }
+            host_event(mut host, m)
+            continue()
+        }
+        continue()
+    }
+    flush(mut host, socket)?
+    // wl_shm.create_pool(id, fd, size): the descriptor travels beside the message.
+    let pool: Vec<u32> = [H_SHM, 16 * 65536, H_POOL, size.to_u32()]
+    if !send_with_fd(host.fd, s, pool.view_of(), memory) { return false }
+    let _ = Sys.close(memory)
+    message(mut host.out, H_POOL, 0, [H_BUFFER, 0, WIDTH, HEIGHT, WIDTH * 4, 1])
+    flush(mut host, socket)?
+    !host.closed
+}
+
+/// Shows the framebuffer, once the host has released the previous frame.
+fn present(mut host: Host) {
+    if !host.ready || host.busy || !host.dirty { return }
+    message(mut host.out, H_SURFACE, 1, [H_BUFFER, 0, 0])
+    message(mut host.out, H_SURFACE, 2, [0, 0, WIDTH, HEIGHT])
+    message(mut host.out, H_SURFACE, 6, [])
+    host.busy = true
+    host.dirty = false
+}
