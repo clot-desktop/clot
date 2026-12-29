@@ -1,0 +1,217 @@
+/// Spike: a Wayland server in Blood alone. It accepts one client, hands it a layer surface,
+/// receives its shared memory and saves the first frame as a PPM image.
+namespace wm
+
+extern service Sys {
+    fn recvmsg(fd: i32, mut msg: MsgHdr, flags: i32) -> i64 = "recvmsg"
+    fn malloc(size: u64) -> u64 = "malloc"
+    fn mmap(addr: u64, len: u64, prot: i32, flags: i32, fd: i32, offset: i64) -> u64 = "mmap"
+}
+
+/// `struct msghdr` of the Linux C library.
+@repr(C) @derive(Copy)
+struct MsgHdr {
+    name: u64
+    namelen: u32
+    pad: u32
+    iov: u64
+    iovlen: u64
+    control: u64
+    controllen: u64
+    flags: u32
+    pad2: u32
+}
+
+const WIDTH: u32 = 640
+const HEIGHT: u32 = 360
+const DATA_SIZE: u64 = 65536
+const CONTROL_SIZE: u64 = 512
+
+// What each object id the client creates stands for.
+const DISPLAY: u32 = 1
+const REGISTRY: u32 = 2
+const COMPOSITOR: u32 = 3
+const SHM: u32 = 4
+const LAYER_SHELL: u32 = 5
+const SURFACE: u32 = 6
+const LAYER_SURFACE: u32 = 7
+const POOL: u32 = 8
+const BUFFER: u32 = 9
+
+@derive(Copy)
+struct Buffer { address: u64, offset: u32, width: u32, height: u32, stride: u32 }
+
+struct Server {
+    kinds: Map<u32, u32>
+    pools: Map<u32, u64>
+    buffers: Map<u32, Buffer>
+    fds: Vec<i32>
+    words: Vec<u32>
+    attached: u32 = 0
+    layer: u32 = 0
+    configured: bool = false
+    saved: bool = false
+    out: std.bytes.Bytes
+}
+
+/// One event: header, then 32-bit arguments.
+fn event(mut out: std.bytes.Bytes, object: u32, opcode: u32, args: [u32]) {
+    out.push_u32_le(object)
+    out.push_u32_le((8 + args.len().to_u32() * 4) * 65536 + opcode)
+    for a in args { out.push_u32_le(a) }
+}
+
+/// `wl_registry.global`, whose second argument is a padded, NUL-terminated string.
+fn global(mut out: std.bytes.Bytes, registry: u32, name: u32, interface: str, version: u32) {
+    let length = interface.len().to_u32() + 1
+    let padded = (length + 3) / 4 * 4
+    out.push_u32_le(registry)
+    out.push_u32_le((8 + 4 + 4 + padded + 4) * 65536)
+    out.push_u32_le(name)
+    out.push_u32_le(length)
+    out.push_str(interface)
+    for _ in interface.len().to_u32()..padded { out.push_byte(0) }
+    out.push_u32_le(version)
+}
+
+fn read_word(address: u64, index: u64) -> u32 needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u32>(address).read_at(index)
+}
+
+/// Saves the pixels of an ARGB buffer as a binary PPM.
+fn save(buffer: Buffer, path: str) needs { std.Unsafe, std.sys.Fs } fails { std.sys.IoError } {
+    let image = std.bytes.Bytes.new()
+    image.push_str("P6\n${buffer.width} ${buffer.height}\n255\n")
+    for y in 0..buffer.height {
+        let row = buffer.address + buffer.offset.to_u64() + y.to_u64() * buffer.stride.to_u64()
+        for x in 0..buffer.width {
+            let pixel = read_word(row, x.to_u64())
+            image.push_byte((pixel / 65536 % 256).to_u8())
+            image.push_byte((pixel / 256 % 256).to_u8())
+            image.push_byte((pixel % 256).to_u8())
+        }
+    }
+    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move image))?
+}
+
+/// Handles one request from the client. `a` are its arguments.
+fn request(mut s: Server, object: u32, opcode: u32, a: [u32], out_path: str) needs { Sys, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let kind = s.kinds.lookup(object) ?? 0
+    if kind == DISPLAY && opcode == 0 {
+        event(mut s.out, a[0], 0, [0])
+        event(mut s.out, DISPLAY, 1, [a[0]])
+    } else if kind == DISPLAY && opcode == 1 {
+        s.kinds.insert(a[0], REGISTRY)
+        global(mut s.out, a[0], 1, "wl_compositor", 6)
+        global(mut s.out, a[0], 2, "wl_shm", 1)
+        global(mut s.out, a[0], 3, "zwlr_layer_shell_v1", 1)
+    } else if kind == REGISTRY && opcode == 0 {
+        // name, interface string, version, new id: the id is the last word.
+        let bound = if a[0] == 1 { COMPOSITOR } else if a[0] == 2 { SHM } else { LAYER_SHELL }
+        s.kinds.insert(a[a.len() - 1], bound)
+    } else if kind == COMPOSITOR && opcode == 0 {
+        s.kinds.insert(a[0], SURFACE)
+    } else if kind == LAYER_SHELL && opcode == 0 {
+        s.kinds.insert(a[0], LAYER_SURFACE)
+        s.layer = a[0]
+    } else if kind == SHM && opcode == 0 {
+        // new id and size; the file descriptor travels beside the message.
+        let fd = s.fds[0]
+        let rest: Vec<i32> = []
+        for i in 1..s.fds.len() { rest.push(s.fds[i]) }
+        s.fds = rest
+        let address = Sys.mmap(0, a[1].to_u64(), 1, 1, fd, 0)
+        std.sys.Stdio.eprintln("received fd $fd, mapped ${a[1]} bytes")
+        s.kinds.insert(a[0], POOL)
+        s.pools.insert(a[0], address)
+    } else if kind == POOL && opcode == 0 {
+        s.kinds.insert(a[0], BUFFER)
+        let address = s.pools.lookup(object) ?? 0
+        s.buffers.insert(a[0], Buffer { address: address, offset: a[1], width: a[2], height: a[3], stride: a[4] })
+    } else if kind == SURFACE && opcode == 1 {
+        s.attached = a[0]
+    } else if kind == SURFACE && opcode == 6 {
+        if s.buffers.lookup(s.attached) is .Some(buffer) {
+            save(buffer, out_path)?
+            std.sys.Stdio.eprintln("saved a ${buffer.width}x${buffer.height} frame")
+            s.saved = true
+        } else if !s.configured && s.layer != 0 {
+            event(mut s.out, s.layer, 0, [1, WIDTH, HEIGHT])
+            s.configured = true
+        }
+    }
+}
+
+/// Reads what the client sent, keeping any file descriptors. False when it hung up.
+fn receive(mut s: Server, fd: i32, data: u64, control: u64, iov: u64) -> bool needs { Sys, std.Unsafe } {
+    let msg = MsgHdr { name: 0, namelen: 0, pad: 0, iov: iov, iovlen: 1, control: control, controllen: CONTROL_SIZE, flags: 0, pad2: 0 }
+    let got = Sys.recvmsg(fd, mut msg, 0)
+    if got <= 0 { return false }
+    // struct cmsghdr: 64-bit length, level, type, then the descriptors.
+    if msg.controllen >= 16 && read_word(control, 2) == 1 && read_word(control, 3) == 1 {
+        let count = (read_word(control, 0).to_u64() - 16) / 4
+        for i in 0..count { s.fds.push(read_word(control, 4 + i).to_i32()) }
+    }
+    for i in 0..got.to_u64() / 4 { s.words.push(read_word(data, i)) }
+    true
+}
+
+fn serve(path: str, out_path: str) needs { Sys, std.Unsafe, std.os.Libc, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.os.Errno } {
+    let listener = std.os.unix_listen(path, 1)?
+    defer std.os.close_quiet(move listener)
+    std.sys.Stdio.eprintln("listening on $path")
+    let client = std.os.unix_accept(listener)?
+    defer std.os.close_quiet(move client)
+    let data = Sys.malloc(DATA_SIZE)
+    let control = Sys.malloc(CONTROL_SIZE)
+    let iov = Sys.malloc(16)
+    let vector = std.ffi.MutPtr.from_raw<u64>(iov)
+    vector.write_at(0, data)
+    vector.write_at(1, DATA_SIZE)
+
+    let s = Server { kinds: Map.new(), pools: Map.new(), buffers: Map.new(), fds: [], words: [], out: std.bytes.Bytes.new() }
+    s.kinds.insert(1, DISPLAY)
+    let raw = client.borrow().raw_fd()
+    loop {
+        if s.saved || !receive(mut s, raw, data, control, iov) { break }
+        let at: u64 = 0
+        loop {
+            if at + 2 > s.words.len() { break }
+            let size = (s.words[at + 1] / 65536 / 4).to_u64()
+            if size < 2 || at + size > s.words.len() { break }
+            let args: Vec<u32> = []
+            for i in at + 2..at + size { args.push(s.words[i]) }
+            request(mut s, s.words[at], s.words[at + 1] % 65536, args, out_path)?
+            at += size
+            continue()
+        }
+        let rest: Vec<u32> = []
+        for i in at..s.words.len() { rest.push(s.words[i]) }
+        s.words = rest
+        if !s.out.is_empty() {
+            std.os.write_all(client, s.out.view_of())?
+            s.out.clear()
+        }
+        continue()
+    }
+}
+
+/// Usage: wm SOCKET_PATH IMAGE_PATH
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        provide { std.os.Libc } {
+            provide { std.Unsafe } {
+                provide { Sys } {
+                    let args = std.os.args()
+                    if args.len() < 2 { return 2 }
+                    try {
+                        serve(args[0], args[1])?
+                        0
+                    } catch {
+                        _ => 1
+                    }
+                }
+            }
+        }
+    }
+}

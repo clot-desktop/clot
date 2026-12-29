@@ -36,7 +36,7 @@ fn clean_exec(exec: str) -> str {
 }
 
 /// The app a `.desktop` file describes, or `.None` if it is not listed.
-fn parse_entry(text: str) -> Option<App> {
+fn parse_entry(text: str, term: str) -> Option<App> {
     let name = ""
     let exec = ""
     let inside = false
@@ -52,18 +52,18 @@ fn parse_entry(text: str) -> Option<App> {
         }
     }
     if name.is_empty() || exec.is_empty() { return .None }
-    if terminal { exec = "konsole -e $exec" }
+    if terminal { exec = "$term -e $exec" }
     .Some(App { name: name, exec: exec })
 }
 
 /// Adds the apps in `dir`. Whatever cannot be read is skipped.
-fn load_dir(dir: str, mut apps: Vec<App>) needs { std.sys.Fs } {
+fn load_dir(dir: str, term: str, mut apps: Vec<App>) needs { std.sys.Fs } {
     try {
         for entry in std.sys.Fs.list(dir)? {
             if entry.name.ends_with(".desktop") {
                 let path = std.path.join(dir, entry.name)
                 try {
-                    if parse_entry(std.sys.Fs.read_text(path)?) is .Some(app) { apps.push(app.clone()) }
+                    if parse_entry(std.sys.Fs.read_text(path)?, term) is .Some(app) { apps.push(app.clone()) }
                 } catch {
                     _ => {}
                 }
@@ -74,11 +74,11 @@ fn load_dir(dir: str, mut apps: Vec<App>) needs { std.sys.Fs } {
     }
 }
 
-fn load_apps() -> Vec<App> needs { std.sys.Fs, std.sys.Env } {
+fn load_apps(term: str) -> Vec<App> needs { std.sys.Fs, std.sys.Env } {
     let apps: Vec<App> = []
-    load_dir("/usr/share/applications", mut apps)
+    load_dir("/usr/share/applications", term, mut apps)
     if std.sys.Env.var("HOME") is .Some(home) {
-        load_dir(std.path.join(home, ".local/share/applications"), mut apps)
+        load_dir(std.path.join(home, ".local/share/applications"), term, mut apps)
     }
     apps.sort_by { (a: App, b: App) -> Ordering => lower(a.name).cmp(lower(b.name)) }
     apps
@@ -122,7 +122,7 @@ fn menu_height(rows: u64) -> u32 {
 }
 
 /// `armed` is one more than the entry waiting for a second Enter, or 0.
-fn draw_menu(apps: Vec<App>, found: Vec<u64>, query: str, selected: u64, armed: u64, hint: str, rows: u64) needs { Bar } {
+fn draw_menu(apps: Vec<App>, found: Vec<u64>, query: str, selected: u64, armed: u64, hint: str, rows: u64, accent: u32) needs { Bar } {
     let height = menu_height(rows)
     Bar.rect(0, 0, WIDTH, height, RULE)
     Bar.rect(1, 1, WIDTH - 2, height - 2, BACKGROUND)
@@ -130,7 +130,7 @@ fn draw_menu(apps: Vec<App>, found: Vec<u64>, query: str, selected: u64, armed: 
     mark(PADDING, (HEIGHT - DOTS * PITCH) / 2)
     let start = PADDING + DOTS * PITCH + 10
     let typed = Bar.text(start, 0, std.bytes.of_str(query), FOREGROUND)
-    Bar.rect(start + typed + 1, 7, 8, HEIGHT - 14, RED)
+    Bar.rect(start + typed + 1, 7, 8, HEIGHT - 14, accent)
     if query.is_empty() {
         let _ = Bar.text(start + 16, 0, std.bytes.of_str(hint), DIM)
     }
@@ -142,12 +142,12 @@ fn draw_menu(apps: Vec<App>, found: Vec<u64>, query: str, selected: u64, armed: 
             let color = if i == selected { FOREGROUND } else { DIM }
             if i == selected {
                 Bar.rect(1, y, WIDTH - 2, HEIGHT, HIGHLIGHT)
-                Bar.rect(1, y, 3, HEIGHT, RED)
+                Bar.rect(1, y, 3, HEIGHT, accent)
             }
             let name = lower(apps[found[i]].name)
             let end = start + Bar.text(start, y, std.bytes.of_str(name), color)
             if armed == found[i] + 1 {
-                let _ = Bar.text(end + 16, y, std.bytes.of_str("press enter again"), RED)
+                let _ = Bar.text(end + 16, y, std.bytes.of_str("press enter again"), accent)
             }
         }
     }
@@ -170,7 +170,7 @@ fn pick(apps: Vec<App>, found: Vec<u64>, i: u64, mut armed: u64) needs { Bar } {
 }
 
 /// A centered list that filters as you type.
-fn run_menu(apps: Vec<App>, hint: str, rows: u64) -> u8 needs { Bar } {
+fn run_menu(apps: Vec<App>, hint: str, rows: u64, accent: u32) -> u8 needs { Bar } {
     if Bar.open(1, WIDTH, menu_height(rows)) != 0 { return 1 }
     let query = ""
     let found = matches(apps, query)
@@ -181,7 +181,7 @@ fn run_menu(apps: Vec<App>, hint: str, rows: u64) -> u8 needs { Bar } {
     loop {
         let event = Bar.next(mut value, mut extra)
         if event == EVENT_DRAW {
-            draw_menu(apps, found, query, selected, armed, hint, rows)
+            draw_menu(apps, found, query, selected, armed, hint, rows, accent)
         } else if event == EVENT_CLICK {
             if extra >= HEIGHT {
                 let i = first_row(selected, rows) + (extra / HEIGHT - 1).to_u64()
@@ -222,8 +222,8 @@ fn run_menu(apps: Vec<App>, hint: str, rows: u64) -> u8 needs { Bar } {
     0
 }
 
-fn run_launcher() -> u8 needs { Bar, std.sys.Fs, std.sys.Env } {
-    run_menu(load_apps(), "search", ROWS)
+fn run_launcher(config: Config) -> u8 needs { Bar, std.sys.Fs, std.sys.Env } {
+    run_menu(load_apps(config.terminal), "search", ROWS, config.accent)
 }
 
 fn power_entries() -> Vec<App> {
@@ -235,8 +235,8 @@ fn power_entries() -> Vec<App> {
     ]
 }
 
-fn run_power() -> u8 needs { Bar } {
-    run_menu(power_entries(), "power", 4)
+fn run_power(config: Config) -> u8 needs { Bar } {
+    run_menu(power_entries(), "power", 4, config.accent)
 }
 
 test "anything that ends the session asks twice" {
@@ -246,13 +246,13 @@ test "anything that ends the session asks twice" {
 }
 
 test "parses a .desktop file and skips hidden ones" {
-    let .Some(app) = parse_entry("[Desktop Entry]\nName=Files\nExec=dolphin %u\n") else {
+    let .Some(app) = parse_entry("[Desktop Entry]\nName=Files\nExec=dolphin %u\n", "konsole") else {
         assert false
         return
     }
     assert app.name == "Files"
     assert app.exec == "dolphin"
-    assert parse_entry("[Desktop Entry]\nName=X\nExec=x\nNoDisplay=true\n").is_none()
+    assert parse_entry("[Desktop Entry]\nName=X\nExec=x\nNoDisplay=true\n", "konsole").is_none()
 }
 
 test "search, type and erase" {

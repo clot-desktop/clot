@@ -66,6 +66,35 @@ So C never calls Blood here. Blood owns the main loop and asks C for the next ev
 
 - `std.os.args()[0]` is the first argument, not the program name.
 
+### Types
+
+- An untyped range such as `for i in 1..7` makes `i` a `u64`, and calling `i.to_u64()` on it
+  is an error, not a no-op.
+- A `Vec<u8>` can be passed to C as a `mut [u8]` buffer directly:
+  `Bar.note_text(0, mut buffer)`.
+
+### Shape of the C side
+
+C owns the protocols (Wayland in `bar.c`, D-Bus in `notify.c`) and queues what arrives.
+Blood keeps the state and decides what to do. Time-based work goes through `bar_wake_at`,
+which produces an `EVENT_TICK`.
+
+### System calls without C
+
+- `std.os` has Unix sockets (`unix_listen`, `unix_accept`, `write_all`) under
+  `provide { std.os.Libc }`.
+- Other libc calls can be declared in an `extern service` with no C source, only their names
+  in `ffi.symbols`. `recvmsg` (to receive file descriptors), `malloc` and `mmap` work this way,
+  with `std.ffi.MutPtr.from_raw` under `std.Unsafe` to read memory.
+- `std.os.Fd` is linear: `defer std.os.close_quiet(move fd)` right after opening it, or every
+  `?` afterwards is rejected with `linear_not_consumed`.
+- A Wayland server built only this way has served a real client: see `compositor/`.
+
+## Testing notifications
+
+Inside the `dbus-run-session` below, start `./clot notify`, then use `notify-send`.
+The private bus keeps the user's notification daemon out of it.
+
 ## Checking the UI without a screen
 
 `BAR_SNAPSHOT=/path/frame.png` makes every surface write its last frame to a PNG. Run it

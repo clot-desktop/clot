@@ -1,0 +1,72 @@
+/// Reads `~/.config/clot/config`: one `key = value` per line, `#` starts a comment.
+namespace clot
+
+pub struct Config {
+    terminal: str = "konsole"
+    files: str = "dolphin"
+    accent: u32 = 0xdc1f3a
+}
+
+/// `#rrggbb`, or `.None` if it is anything else.
+fn parse_color(text: str) -> Option<u32> {
+    if text.len() != 7 || !text.starts_with("#") { return .None }
+    let color: u32 = 0
+    for i in 1..7 {
+        let b = text.byte(i)
+        let digit = if b >= '0' && b <= '9' {
+            b - '0'
+        } else if b >= 'a' && b <= 'f' {
+            b - 'a' + 10
+        } else if b >= 'A' && b <= 'F' {
+            b - 'A' + 10
+        } else {
+            return .None
+        }
+        color = color * 16 + digit.to_u32()
+    }
+    .Some(color)
+}
+
+/// Unknown keys and bad values keep the default.
+fn parse_config(text: str) -> Config {
+    let config = Config {}
+    for line in text.lines() {
+        if line.starts_with("#") { continue }
+        let .Some(at) = find_equals(line) else { continue }
+        let key = line[0..at].trim()
+        let value = line[at + 1..line.len()].trim()
+        if value.is_empty() { continue }
+        if key == "terminal" { config.terminal = value.clone() }
+        if key == "files" { config.files = value.clone() }
+        if key == "accent" {
+            if parse_color(value) is .Some(color) { config.accent = color }
+        }
+    }
+    config
+}
+
+fn find_equals(line: str) -> Option<u64> {
+    try {
+        .Some(line.find("=")?)
+    } catch {
+        NotFound { .. } => .None
+    }
+}
+
+fn load_config() -> Config needs { std.sys.Fs, std.sys.Env } {
+    let .Some(home) = std.sys.Env.var("HOME") else { return Config {} }
+    try {
+        parse_config(std.sys.Fs.read_text(std.path.join(home, ".config/clot/config"))?)
+    } catch {
+        _ => Config {}
+    }
+}
+
+test "reads the keys it knows and keeps the rest at their defaults" {
+    let c = parse_config("# mine\nterminal = alacritty -o x=1\naccent=#00ff7F\nfiles =\nnope = 1\n")
+    assert c.terminal == "alacritty -o x=1"
+    assert c.accent == 0x00ff7f
+    assert c.files == "dolphin"
+    assert parse_color("red").is_none()
+    assert parse_color("#12345g").is_none()
+}

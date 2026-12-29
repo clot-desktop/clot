@@ -1,3 +1,4 @@
 # Run by labwc when the session starts.
 /usr/local/bin/clot wallpaper >/dev/null 2>&1 &
 /usr/local/bin/clot >/dev/null 2>&1 &
+/usr/local/bin/clot notify >/dev/null 2>&1 &

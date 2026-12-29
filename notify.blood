@@ -1,0 +1,130 @@
+/// Notifications: a stack of cards under the top right corner. A click dismisses one.
+namespace clot
+
+const NOTE_WIDTH: u32 = 360
+const NOTE_HEIGHT: u32 = 64
+const NOTE_LIMIT: u64 = 4
+
+const EXPIRED: u32 = 1
+const DISMISSED: u32 = 2
+const CLOSED: u32 = 3
+
+/// `until` is in `bar_now_ms` time, 0 for a note that stays.
+pub struct Note { id: u32, summary: str, body: str, until: u64 }
+
+/// Drops the note `id`, and tells whether it was there.
+fn remove(mut notes: Vec<Note>, id: u32) -> bool {
+    let kept: Vec<Note> = []
+    let found = false
+    for n in notes {
+        if n.id == id { found = true } else { kept.push(copy_note(n)) }
+    }
+    notes = kept
+    found
+}
+
+fn copy_note(n: Note) -> Note {
+    Note { id: n.id, summary: n.summary.clone(), body: n.body.clone(), until: n.until }
+}
+
+/// Adds a note or replaces the one with its id. Returns the id pushed out, if any.
+fn add(mut notes: Vec<Note>, move note: Note) -> Option<u32> {
+    let _ = remove(mut notes, note.id)
+    notes.push(move note)
+    if notes.len() <= NOTE_LIMIT { return .None }
+    let oldest = notes[0].id
+    let _ = remove(mut notes, oldest)
+    .Some(oldest)
+}
+
+/// The ids whose time is up at `now`.
+fn expired(notes: Vec<Note>, now: u64) -> Vec<u32> {
+    let ids: Vec<u32> = []
+    for n in notes {
+        if n.until > 0 && n.until <= now { ids.push(n.id) }
+    }
+    ids
+}
+
+/// When the next note expires, 0 if none will.
+fn next_expiry(notes: Vec<Note>) -> u64 {
+    let next: u64 = 0
+    for n in notes {
+        if n.until > 0 && (next == 0 || n.until < next) { next = n.until }
+    }
+    next
+}
+
+fn note_text(field: u32) -> str needs { Bar } {
+    let buffer: Vec<u8> = Vec.filled(1024, 0)
+    let length = Bar.note_text(field, mut buffer)
+    try {
+        std.text.from_utf8_slice(buffer[0..length.to_u64()])?
+    } catch {
+        std.Malformed { .. } => ""
+    }
+}
+
+fn draw_notes(notes: Vec<Note>, config: Config) needs { Bar } {
+    let y: u32 = 0
+    for n in notes {
+        Bar.rect(0, y, NOTE_WIDTH, NOTE_HEIGHT, RULE)
+        Bar.rect(1, y + 1, NOTE_WIDTH - 2, NOTE_HEIGHT - 2, BACKGROUND)
+        Bar.rect(1, y + 1, 3, NOTE_HEIGHT - 2, config.accent)
+        let _ = Bar.text(PADDING + 3, y + 3, std.bytes.of_str(n.summary), FOREGROUND)
+        let _ = Bar.text(PADDING + 3, y + 31, std.bytes.of_str(n.body), DIM)
+        y += NOTE_HEIGHT
+    }
+    Bar.commit()
+}
+
+fn run_notifications(config: Config) -> u8 needs { Bar } {
+    if Bar.open(3, 0, 0) != 0 { return 1 }
+    let notes: Vec<Note> = []
+    let value: u32 = 0
+    let extra: u32 = 0
+    loop {
+        let event = Bar.next(mut value, mut extra)
+        if event == EVENT_DRAW {
+            draw_notes(notes, config)
+            continue()
+        } else if event == EVENT_NOTE {
+            let until = if extra == 0 { 0 } else { Bar.now_ms() + extra.to_u64() }
+            let note = Note { id: value, summary: note_text(0), body: note_text(1), until: until }
+            if add(mut notes, move note) is .Some(old) { Bar.note_closed(old, EXPIRED) }
+        } else if event == EVENT_NOTE_GONE {
+            if remove(mut notes, value) { Bar.note_closed(value, CLOSED) }
+        } else if event == EVENT_CLICK {
+            let row = (extra / NOTE_HEIGHT).to_u64()
+            if row < notes.len() {
+                let id = notes[row].id
+                if remove(mut notes, id) { Bar.note_closed(id, DISMISSED) }
+            }
+        } else if event == EVENT_TICK {
+            for id in expired(notes, Bar.now_ms()) {
+                if remove(mut notes, id) { Bar.note_closed(id, EXPIRED) }
+            }
+        } else if event != EVENT_KEY && event != EVENT_SCROLL {
+            break
+        }
+        Bar.resize(NOTE_WIDTH, notes.len().to_u32() * NOTE_HEIGHT)
+        Bar.wake_at(next_expiry(notes))
+        continue()
+    }
+    0
+}
+
+test "notes replace, overflow and expire" {
+    let notes: Vec<Note> = []
+    for id in 1..=4 {
+        assert add(mut notes, Note { id: id.to_u32(), summary: "s", body: "", until: 100 }).is_none()
+    }
+    assert add(mut notes, Note { id: 2, summary: "new", body: "", until: 0 }).is_none()
+    assert notes.len() == 4
+    assert (add(mut notes, Note { id: 9, summary: "s", body: "", until: 50 }) ?? 0) == 1
+    assert next_expiry(notes) == 50
+    assert expired(notes, 60).len() == 1
+    assert expired(notes, 100).len() == 3
+    assert remove(mut notes, 9)
+    assert !remove(mut notes, 9)
+}

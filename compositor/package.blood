@@ -1,0 +1,5 @@
+Package {
+    name: "wm"
+    entry: "wm.main"
+    ffi: Ffi { symbols: ["recvmsg", "malloc", "mmap"] }
+}

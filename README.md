@@ -22,6 +22,7 @@
 | **Bar** | Launcher, terminal and file manager buttons; network, volume, battery, clock and power |
 | **Launcher** | Lists your `.desktop` apps, filters as you type, arrows and Enter |
 | **Power menu** | Suspend, log out, restart, shut down; the last three ask twice |
+| **Notifications** | Cards under the top right corner; click to dismiss |
 | **Wallpaper** | A clot, drawn dot by dot in Blood |
 | **Session** | `labwc` as the compositor, themed to match |
 
@@ -31,7 +32,7 @@ else in Blood.
 ## Build
 
 You need [Blood](https://github.com/anomalyco/blood) 0.0.26, Clang, `wayland-client`,
-`pangocairo`, `xkbcommon`, plus `konsole` and `dolphin` for the default buttons and `wpctl` for the volume.
+`pangocairo`, `xkbcommon`, `libsystemd`, plus `konsole` and `dolphin` for the default buttons and `wpctl` for the volume.
 
 ```sh
 blood test
@@ -39,7 +40,7 @@ blood build clot.main -o clot
 ```
 
 The `c_flags` in `package.blood` came from `pkg-config` on Arch Linux. On another distro,
-replace them with the output of `pkg-config --cflags wayland-client pangocairo xkbcommon`.
+replace them with the output of `pkg-config --cflags wayland-client pangocairo xkbcommon libsystemd`.
 
 ## Try it
 
@@ -50,6 +51,17 @@ Inside a compositor that supports layer shell (KWin, labwc, Sway, Hyprland):
 ./clot launcher     # the launcher
 ./clot power        # the power menu
 ./clot wallpaper    # the wallpaper
+./clot notify       # notifications (only one daemon can run per session)
+```
+
+## Configure
+
+`~/.config/clot/config`, all keys optional. Restart Clot to apply.
+
+```
+terminal = konsole
+files = dolphin
+accent = #dc1f3a
 ```
 
 ## Install the session
@@ -74,9 +86,12 @@ The session uses a Spanish keyboard layout. Change it in `session/environment`.
 ```
 main.blood        bar, the mark and the entry point
 status.blood      network, volume and battery
+notify.blood      notifications
+config.blood      config file
 launcher.blood    app launcher and power menu
 wallpaper.blood   wallpaper
 bar.c             Wayland, drawing and input
+notify.c          D-Bus notification service
 session/          labwc config and login entry
 assets/           logo (assets/logo.py regenerates it) and screenshot
 ```
@@ -86,6 +101,4 @@ assets/           logo (assets/logo.py regenerates it) and screenshot
 Clot grows with Blood: every new release of the language is a chance to improve the desktop
 and move more of it out of C.
 
-- [ ] Notifications
-- [ ] Config file
 - [ ] Our own compositor, much later

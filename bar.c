@@ -17,8 +17,9 @@
 #include <wayland-client.h>
 /* The XML names an argument "namespace", which is fine in C. */
 #include "layer-shell.h"
+#include "notify.h"
 
-enum { EVENT_CLOSED, EVENT_DRAW, EVENT_CLICK, EVENT_KEY, EVENT_SCROLL };
+enum { EVENT_CLOSED, EVENT_DRAW, EVENT_CLICK, EVENT_KEY, EVENT_SCROLL, EVENT_NOTE, EVENT_NOTE_GONE, EVENT_TICK };
 #define ROW 30
 
 static struct {
@@ -43,7 +44,8 @@ static struct {
     uint32_t keys[64][2];
     unsigned key_head, key_tail;
     int running, dirty, configured;
-    uint32_t mode; /* 0 bar, 1 centered window, 2 wallpaper */
+    uint32_t mode; /* 0 bar, 1 centered window, 2 wallpaper, 3 notifications */
+    uint64_t wake_at; /* monotonic ms, 0 for never */
     int clicked;
     uint32_t click_x;
     time_t drawn;
@@ -246,8 +248,75 @@ static void registry_global(void *d, struct wl_registry *r, uint32_t name, const
 static void registry_remove(void *d, struct wl_registry *r, uint32_t name) {}
 static const struct wl_registry_listener registry_listener = { registry_global, registry_remove };
 
+uint64_t bar_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/* Asks bar_next for an EVENT_TICK at that time; 0 cancels. */
+void bar_wake_at(uint64_t ms) { bar.wake_at = ms; }
+
+static void create_surface(uint32_t mode, uint32_t width, uint32_t height) {
+    bar.surface = wl_compositor_create_surface(bar.compositor);
+    wl_surface_add_listener(bar.surface, &surface_listener, NULL);
+    static const uint32_t layers[] = { ZWLR_LAYER_SHELL_V1_LAYER_TOP,
+        ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND,
+        ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY };
+    static const char *names[] = { "clot-bar", "clot-launcher", "clot-wallpaper", "clot-notifications" };
+    uint32_t sides = ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT |
+        ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT;
+    bar.layer = zwlr_layer_shell_v1_get_layer_surface(bar.layer_shell, bar.surface, NULL,
+        layers[mode], names[mode]);
+    zwlr_layer_surface_v1_add_listener(bar.layer, &layer_listener, NULL);
+    zwlr_layer_surface_v1_set_size(bar.layer, width, height);
+    if (mode == 0) {
+        zwlr_layer_surface_v1_set_anchor(bar.layer, sides);
+        zwlr_layer_surface_v1_set_exclusive_zone(bar.layer, height);
+    } else if (mode == 1) {
+        zwlr_layer_surface_v1_set_keyboard_interactivity(bar.layer,
+            ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE);
+    } else if (mode == 2) {
+        zwlr_layer_surface_v1_set_anchor(bar.layer, sides | ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM);
+        zwlr_layer_surface_v1_set_exclusive_zone(bar.layer, -1);
+    } else {
+        zwlr_layer_surface_v1_set_anchor(bar.layer, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP |
+            ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
+        zwlr_layer_surface_v1_set_margin(bar.layer, 8, 8, 0, 0);
+    }
+    wl_surface_commit(bar.surface);
+
+}
+
+static void destroy_surface(void) {
+    if (!bar.surface) return;
+    zwlr_layer_surface_v1_destroy(bar.layer);
+    wl_surface_destroy(bar.surface);
+    bar.layer = NULL;
+    bar.surface = NULL;
+    bar.configured = 0;
+}
+
+/* Notifications only: sizes the surface, and removes it when height is 0. */
+void bar_resize(uint32_t width, uint32_t height) {
+    if (!height) {
+        destroy_surface();
+        return;
+    }
+    if (bar.surface && width == bar.width && height == bar.height) return;
+    bar.width = width;
+    bar.height = height;
+    bar.configured = 0; /* draw once the compositor agrees on the size */
+    if (!bar.surface) {
+        create_surface(3, width, height);
+    } else {
+        zwlr_layer_surface_v1_set_size(bar.layer, width, height);
+        wl_surface_commit(bar.surface);
+    }
+}
+
 /* Creates the surface. mode: 0 the top bar, 1 a centered window that grabs the keyboard,
- * 2 the wallpaper. Returns 0 on success. */
+ * 2 the wallpaper, 3 notifications (no surface until bar_resize). Returns 0 on success. */
 int32_t bar_open(uint32_t mode, uint32_t width, uint32_t height) {
     bar.mode = mode;
     bar.width = width;
@@ -262,29 +331,11 @@ int32_t bar_open(uint32_t mode, uint32_t width, uint32_t height) {
         wl_display_disconnect(bar.display);
         return 2;
     }
-    bar.surface = wl_compositor_create_surface(bar.compositor);
-    wl_surface_add_listener(bar.surface, &surface_listener, NULL);
-    static const uint32_t layers[] = { ZWLR_LAYER_SHELL_V1_LAYER_TOP,
-        ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND };
-    static const char *names[] = { "clot-barra", "clot-launcher", "clot-fondo" };
-    uint32_t sides = ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT |
-        ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT;
-    bar.layer = zwlr_layer_shell_v1_get_layer_surface(bar.layer_shell, bar.surface, NULL,
-        layers[mode % 3], names[mode % 3]);
-    zwlr_layer_surface_v1_add_listener(bar.layer, &layer_listener, NULL);
-    zwlr_layer_surface_v1_set_size(bar.layer, width, height);
-    if (mode == 0) {
-        zwlr_layer_surface_v1_set_anchor(bar.layer, sides);
-        zwlr_layer_surface_v1_set_exclusive_zone(bar.layer, height);
-    } else if (mode == 1) {
-        zwlr_layer_surface_v1_set_keyboard_interactivity(bar.layer,
-            ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE);
+    if (mode == 3) {
+        if (notify_open()) return 3;
     } else {
-        zwlr_layer_surface_v1_set_anchor(bar.layer, sides | ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM);
-        zwlr_layer_surface_v1_set_exclusive_zone(bar.layer, -1);
+        create_surface(mode, width, height);
     }
-    wl_surface_commit(bar.surface);
-
     bar.running = 1;
     return 0;
 }
@@ -314,6 +365,21 @@ uint32_t bar_next(uint32_t *value, uint32_t *extra) {
             bar.dirty = 1;
             return EVENT_SCROLL;
         }
+        if (bar.mode == 3) {
+            uint32_t id, timeout_ms;
+            int kind = notify_pop(&id, &timeout_ms);
+            if (kind != NOTE_NONE) {
+                bar.dirty = 1;
+                *value = id;
+                *extra = timeout_ms;
+                return kind == NOTE_SHOW ? EVENT_NOTE : EVENT_NOTE_GONE;
+            }
+            if (bar.wake_at && bar_now_ms() >= bar.wake_at) {
+                bar.wake_at = 0;
+                bar.dirty = 1;
+                return EVENT_TICK;
+            }
+        }
         /* Only the bar shows the time, so only the bar wakes up on its own. */
         struct timespec ts;
         clock_gettime(CLOCK_REALTIME, &ts);
@@ -326,13 +392,26 @@ uint32_t bar_next(uint32_t *value, uint32_t *extra) {
             if (!begin_frame()) break;
             *value = bar.width;
             *extra = bar.mode == 2 ? bar.height : (uint32_t)(tm.tm_hour * 3600 + tm.tm_min * 60 + tm.tm_sec);
+            if (bar.mode == 3) *extra = bar.height;
             return EVENT_DRAW;
         }
         while (wl_display_prepare_read(bar.display) != 0) wl_display_dispatch_pending(bar.display);
         wl_display_flush(bar.display);
-        struct pollfd pfd = { wl_display_get_fd(bar.display), POLLIN, 0 };
-        if (poll(&pfd, 1, bar.mode == 0 ? 1001 - (int)(ts.tv_nsec / 1000000) : -1) > 0) wl_display_read_events(bar.display);
+        /* poll ignores the second entry when there is no bus: its fd is -1 */
+        struct pollfd pfd[2] = {
+            { wl_display_get_fd(bar.display), POLLIN, 0 },
+            { notify_fd(), notify_events(), 0 },
+        };
+        int timeout = -1;
+        if (bar.mode == 0) {
+            timeout = 1001 - (int)(ts.tv_nsec / 1000000);
+        } else if (bar.wake_at) {
+            uint64_t ms = bar_now_ms();
+            timeout = bar.wake_at > ms ? (int)(bar.wake_at - ms) : 0;
+        }
+        if (poll(pfd, 2, timeout) > 0 && (pfd[0].revents & POLLIN)) wl_display_read_events(bar.display);
         else wl_display_cancel_read(bar.display);
+        if (notify_process() < 0) break;
         if (wl_display_dispatch_pending(bar.display) < 0 || wl_display_get_error(bar.display)) break;
     }
     return EVENT_CLOSED;
