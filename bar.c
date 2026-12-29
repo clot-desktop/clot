@@ -18,7 +18,7 @@
 /* The XML names an argument "namespace", which is fine in C. */
 #include "layer-shell.h"
 
-enum { EVENT_CLOSED, EVENT_DRAW, EVENT_CLICK, EVENT_KEY };
+enum { EVENT_CLOSED, EVENT_DRAW, EVENT_CLICK, EVENT_KEY, EVENT_SCROLL };
 #define ROW 30
 
 static struct {
@@ -47,6 +47,7 @@ static struct {
     int clicked;
     uint32_t click_x;
     time_t drawn;
+    double scroll; /* accumulated wheel or touchpad movement */
     /* current frame, between bar_next() == EVENT_DRAW and bar_commit() */
     cairo_surface_t *image;
     void *pixels;
@@ -165,7 +166,9 @@ static void pointer_button(void *d, struct wl_pointer *p, uint32_t serial, uint3
         bar.clicked = 1;
     }
 }
-static void pointer_axis(void *d, struct wl_pointer *p, uint32_t time, uint32_t axis, wl_fixed_t value) {}
+static void pointer_axis(void *d, struct wl_pointer *p, uint32_t time, uint32_t axis, wl_fixed_t value) {
+    if (axis == WL_POINTER_AXIS_VERTICAL_SCROLL) bar.scroll += wl_fixed_to_double(value);
+}
 /* The seat is bound at version 1, so later events never arrive. */
 static const struct wl_pointer_listener pointer_listener = {
     .enter = pointer_enter, .leave = pointer_leave, .motion = pointer_motion,
@@ -304,8 +307,18 @@ uint32_t bar_next(uint32_t *value, uint32_t *extra) {
             *extra = slot[1];
             return EVENT_KEY;
         }
-        time_t now = time(NULL);
-        if (bar.configured && (bar.dirty || (bar.mode != 2 && now != bar.drawn))) {
+        if (bar.scroll >= 10 || bar.scroll <= -10) {
+            *value = bar.pointer_x > 0 ? (uint32_t)bar.pointer_x : 0;
+            *extra = bar.scroll < 0; /* 1 is up */
+            bar.scroll = 0;
+            bar.dirty = 1;
+            return EVENT_SCROLL;
+        }
+        /* Only the bar shows the time, so only the bar wakes up on its own. */
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        time_t now = ts.tv_sec;
+        if (bar.configured && (bar.dirty || (bar.mode == 0 && now != bar.drawn))) {
             struct tm tm;
             localtime_r(&now, &tm);
             bar.dirty = 0;
@@ -318,7 +331,7 @@ uint32_t bar_next(uint32_t *value, uint32_t *extra) {
         while (wl_display_prepare_read(bar.display) != 0) wl_display_dispatch_pending(bar.display);
         wl_display_flush(bar.display);
         struct pollfd pfd = { wl_display_get_fd(bar.display), POLLIN, 0 };
-        if (poll(&pfd, 1, bar.dirty ? 0 : 200) > 0) wl_display_read_events(bar.display);
+        if (poll(&pfd, 1, bar.mode == 0 ? 1001 - (int)(ts.tv_nsec / 1000000) : -1) > 0) wl_display_read_events(bar.display);
         else wl_display_cancel_read(bar.display);
         if (wl_display_dispatch_pending(bar.display) < 0 || wl_display_get_error(bar.display)) break;
     }

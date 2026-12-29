@@ -19,8 +19,9 @@
 
 | Piece | What it does |
 |---|---|
-| **Bar** | Launcher, terminal and file manager buttons, plus a clock |
+| **Bar** | Launcher, terminal and file manager buttons; network, volume, battery, clock and power |
 | **Launcher** | Lists your `.desktop` apps, filters as you type, arrows and Enter |
+| **Power menu** | Suspend, log out, restart, shut down; the last three ask twice |
 | **Wallpaper** | A clot, drawn dot by dot in Blood |
 | **Session** | `labwc` as the compositor, themed to match |
 
@@ -30,7 +31,7 @@ else in Blood.
 ## Build
 
 You need [Blood](https://github.com/anomalyco/blood) 0.0.26, Clang, `wayland-client`,
-`pangocairo`, `xkbcommon`, plus `konsole` and `dolphin` for the default buttons.
+`pangocairo`, `xkbcommon`, plus `konsole` and `dolphin` for the default buttons and `wpctl` for the volume.
 
 ```sh
 blood test
@@ -47,6 +48,7 @@ Inside a compositor that supports layer shell (KWin, labwc, Sway, Hyprland):
 ```sh
 ./clot              # the bar
 ./clot launcher     # the launcher
+./clot power        # the power menu
 ./clot wallpaper    # the wallpaper
 ```
 
@@ -63,6 +65,7 @@ The session uses a Spanish keyboard layout. Change it in `session/environment`.
 |---|---|
 | <kbd>Super</kbd> + <kbd>Space</kbd> | launcher |
 | <kbd>Super</kbd> + <kbd>Enter</kbd> | terminal |
+| <kbd>Super</kbd> + <kbd>Esc</kbd> | power menu |
 | <kbd>Super</kbd> + <kbd>Q</kbd> | close window |
 | <kbd>Super</kbd> + <kbd>Shift</kbd> + <kbd>E</kbd> | log out |
 
@@ -70,7 +73,8 @@ The session uses a Spanish keyboard layout. Change it in `session/environment`.
 
 ```
 main.blood        bar, the mark and the entry point
-launcher.blood    app launcher
+status.blood      network, volume and battery
+launcher.blood    app launcher and power menu
 wallpaper.blood   wallpaper
 bar.c             Wayland, drawing and input
 session/          labwc config and login entry
@@ -79,8 +83,9 @@ assets/           logo (assets/logo.py regenerates it) and screenshot
 
 ## Next
 
+Clot grows with Blood: every new release of the language is a chance to improve the desktop
+and move more of it out of C.
+
 - [ ] Notifications
-- [ ] Power menu
-- [ ] Volume, network and battery in the bar
 - [ ] Config file
 - [ ] Our own compositor, much later

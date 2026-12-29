@@ -1,0 +1,124 @@
+/// What the right side of the bar shows: network, volume and battery.
+namespace clot
+
+/// Seconds between two readings.
+const REFRESH: u32 = 5
+
+pub struct Status {
+    net: str = ""
+    volume: str = ""
+    battery: str = ""
+    read_at: u32 = 0
+    ready: bool = false
+}
+
+/// `wpctl get-volume` prints `Volume: 0.45`, with `[MUTED]` when muted.
+fn volume_text(output: str) -> str {
+    if output.contains("[MUTED]") { return "muted" }
+    let parts = output.trim().split(" ")
+    if parts.len() < 2 { return "" }
+    try {
+        let level = std.num.parse_f64(parts[1])?
+        let percent = (level * 100.0 + 0.5).to_u64()
+        "vol ${percent}%"
+    } catch {
+        std.Malformed { .. } => ""
+    }
+}
+
+/// Empty when there is no sound server, so the bar leaves it out.
+fn read_volume() -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("wpctl")
+    std.sys.arg(mut cmd, "get-volume")
+    std.sys.arg(mut cmd, "@DEFAULT_AUDIO_SINK@")
+    std.sys.timeout(mut cmd, 500000000)
+    try {
+        volume_text(std.sys.Process.run(cmd)?.stdout)
+    } catch {
+        _ => ""
+    }
+}
+
+fn read_line(path: str) -> str needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.read_text(path)?.trim().clone()
+    } catch {
+        _ => ""
+    }
+}
+
+/// First battery found, or empty on a desktop machine.
+fn read_battery() -> str needs { std.sys.Fs } {
+    for n in 0..4 {
+        let dir = "/sys/class/power_supply/BAT$n"
+        let capacity = read_line("$dir/capacity")
+        if !capacity.is_empty() {
+            let charging = read_line("$dir/status") == "Charging"
+            return if charging { "chg ${capacity}%" } else { "bat ${capacity}%" }
+        }
+    }
+    ""
+}
+
+/// Wired and wireless interfaces only: bridges and tunnels do not count.
+fn link_name(interface: str) -> str {
+    if interface.starts_with("wl") {
+        "wifi"
+    } else if interface.starts_with("en") || interface.starts_with("eth") {
+        "wired"
+    } else {
+        ""
+    }
+}
+
+fn read_net() -> str needs { std.sys.Fs } {
+    try {
+        for entry in std.sys.Fs.list("/sys/class/net")? {
+            let name = link_name(entry.name)
+            if !name.is_empty() && read_line("/sys/class/net/${entry.name}/operstate") == "up" {
+                return name
+            }
+        }
+        "offline"
+    } catch {
+        _ => ""
+    }
+}
+
+fn refresh(mut status: Status, now: u32) needs { std.sys.Fs, std.sys.Process } {
+    // `now` goes back to zero at midnight.
+    if status.ready && now >= status.read_at && now - status.read_at < REFRESH { return }
+    status.net = read_net()
+    status.volume = read_volume()
+    status.battery = read_battery()
+    status.read_at = now
+    status.ready = true
+}
+
+/// Changes the volume and waits, so that the next reading already sees it.
+fn change_volume(verb: str, amount: str) needs { std.sys.Process } {
+    let cmd = std.sys.command("wpctl")
+    std.sys.arg(mut cmd, verb)
+    std.sys.arg(mut cmd, "@DEFAULT_AUDIO_SINK@")
+    std.sys.arg(mut cmd, amount)
+    std.sys.timeout(mut cmd, 500000000)
+    try {
+        let _ = std.sys.Process.run(cmd)?
+    } catch {
+        _ => {}
+    }
+}
+
+test "reads the volume wpctl prints" {
+    assert volume_text("Volume: 0.45\n") == "vol 45%"
+    assert volume_text("Volume: 1.00\n") == "vol 100%"
+    assert volume_text("Volume: 0.30 [MUTED]\n") == "muted"
+    assert volume_text("") == ""
+}
+
+test "only real network links count" {
+    assert link_name("wlan0") == "wifi"
+    assert link_name("enp3s0") == "wired"
+    assert link_name("docker0") == ""
+    assert link_name("tailscale0") == ""
+}
