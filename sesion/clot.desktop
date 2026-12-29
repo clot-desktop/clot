@@ -1,0 +1,6 @@
+[Desktop Entry]
+Name=Clot
+Comment=Escritorio escrito en Blood
+Exec=labwc -C /usr/local/share/clot/labwc
+Type=Application
+DesktopNames=clot

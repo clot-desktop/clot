@@ -1,0 +1,77 @@
+/// Fondo de pantalla: tres coagulos hechas de puntos sobre negro.
+namespace clot
+
+/// Separacion entre puntos.
+const CELL: u32 = 7
+
+/// Tamano y color de un punto segun lo lejos que esta de la luz (0 = en la luz).
+/// `shade` va en centesimos del radio al cuadrado.
+fn halftone(shade: u64) -> (u32, u32) {
+    if shade < 2 {
+        (5, MARK_SPARK)
+    } else if shade < 20 {
+        (5, MARK_LIGHT)
+    } else if shade < 60 {
+        (4, RED)
+    } else if shade < 120 {
+        (3, RED)
+    } else {
+        (2, MARK_DARK)
+    }
+}
+
+fn square(n: u32) -> u64 {
+    n.to_u64() * n.to_u64()
+}
+
+/// Una esfera con centro (`cx`, `cy`) y la luz arriba a la izquierda.
+fn sphere(cx: u32, cy: u32, r: u32) needs { Bar } {
+    if r < CELL { return }
+    let lx = cx - r / 3
+    let ly = cy - r / 3
+    let steps = r * 2 / CELL
+    for row in 0..=steps {
+        for col in 0..=steps {
+            let x = cx - r + col * CELL
+            let y = cy - r + row * CELL
+            if square(gap(x, cx)) + square(gap(y, cy)) <= square(r) {
+                let shade = (square(gap(x, lx)) + square(gap(y, ly))) * 100 / square(r)
+                // Desparrama el borde entre un tono y el otro para que no se vean anillos.
+                let noise = ((col * 5 + row * 3) % 7).to_u64()
+                let (size, color) = halftone(shade + noise * (shade / 12))
+                Bar.rect(x, y, size, size, color)
+            }
+        }
+    }
+}
+
+fn draw_wallpaper(width: u32, height: u32) needs { Bar } {
+    Bar.rect(0, 0, width, height, BACKGROUND)
+    let unit = if width < height { width } else { height }
+    sphere(width / 10 * 7, height / 100 * 56, unit / 100 * 30)
+    sphere(width / 100 * 43, height / 100 * 74, unit / 100 * 11)
+    sphere(width / 100 * 86, height / 100 * 21, unit / 100 * 6)
+    Bar.commit()
+}
+
+fn run_wallpaper() -> u8 needs { Bar } {
+    if Bar.open(2, 0, 0) != 0 { return 1 }
+    let width: u32 = 0
+    let height: u32 = 0
+    loop {
+        let event = Bar.next(mut width, mut height)
+        if event == EVENT_DRAW {
+            draw_wallpaper(width, height)
+        } else if event != EVENT_CLICK && event != EVENT_KEY {
+            break
+        }
+        continue()
+    }
+    0
+}
+
+test "el punto se achica al alejarse de la luz" {
+    assert halftone(0).0 == 5
+    assert halftone(90).0 == 3
+    assert halftone(200).1 == MARK_DARK
+}

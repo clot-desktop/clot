@@ -1,0 +1,12 @@
+<?xml version="1.0"?>
+<labwc_config>
+  <core><gap>6</gap></core>
+  <theme><cornerRadius>2</cornerRadius></theme>
+  <keyboard>
+    <default />
+    <keybind key="W-space"><action name="Execute" command="/usr/local/bin/clot launcher" /></keybind>
+    <keybind key="W-Return"><action name="Execute" command="konsole" /></keybind>
+    <keybind key="W-q"><action name="Close" /></keybind>
+    <keybind key="W-S-e"><action name="Exit" /></keybind>
+  </keyboard>
+</labwc_config>
