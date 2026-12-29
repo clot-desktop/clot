@@ -1,16 +1,23 @@
 #!/bin/sh
-# Opens the compositor in a window and runs a Clot piece inside it. `./run.sh wallpaper`
+# Opens the compositor in a window with the wallpaper and the bar inside. Extra arguments
+# name more Clot pieces: `./run.sh launcher`
 set -eu
 here="$(cd "$(dirname "$0")" && pwd)"
 clot="$here/../clot"
 [ -f "$clot" ] || clot="$here/clot"
 dir=$(mktemp -d)
-trap 'rm -rf "$dir"' EXIT
+pids=""
+trap 'kill $pids 2>/dev/null || true; rm -rf "$dir"' EXIT
 "$here/wm" "$dir/wayland-0" &
 server=$!
 while [ ! -S "$dir/wayland-0" ]; do
     kill -0 "$server" 2>/dev/null || exit 1
     sleep 0.1
 done
-WAYLAND_DISPLAY="$dir/wayland-0" "$clot" "$@" || true
+export WAYLAND_DISPLAY="$dir/wayland-0"
+for piece in wallpaper "" "$@"; do
+    "$clot" $piece &
+    pids="$pids $!"
+    sleep 0.2
+done
 wait "$server" || true

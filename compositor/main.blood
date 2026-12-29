@@ -1,245 +1,23 @@
 /// A Wayland compositor experiment in Blood alone. It shows its screen in a window of the
-/// running desktop and serves one client with a layer surface.
+/// running desktop and serves apps that use layer surfaces.
 namespace wm
 
 const WIDTH: u32 = 960
 const HEIGHT: u32 = 540
 const BACKGROUND: u32 = 0x191919
+const MAX_CLIENTS: u64 = 16
 
-// What each object id the client creates stands for.
-const DISPLAY: u32 = 1
-const REGISTRY: u32 = 2
-const COMPOSITOR: u32 = 3
-const SHM: u32 = 4
-const LAYER_SHELL: u32 = 5
-const SURFACE: u32 = 6
-const LAYER_SURFACE: u32 = 7
-const POOL: u32 = 8
-const BUFFER: u32 = 9
-const CALLBACK: u32 = 10
-
-/// Shared memory of the client. It is unmapped once the pool and its buffer are both gone.
-@derive(Copy)
-struct Pool { address: u64, size: u64, buffers: u32, destroyed: bool }
-
-@derive(Copy)
-struct Buffer { pool: u32, offset: u32, width: u32, height: u32, stride: u32 }
-
-struct Server {
-    kinds: Map<u32, u32> = Map.new()
-    pools: Map<u32, Pool> = Map.new()
-    buffers: Map<u32, Buffer> = Map.new()
-    words: Vec<u32> = []
-    fds: Vec<i32> = []
-    frames: Vec<u32> = []
-    out: std.bytes.Bytes
-    attached: u32 = 0
-    layer: u32 = 0
-    wanted_width: u32 = 0
-    wanted_height: u32 = 0
-    configured: bool = false
-}
-
-/// `wl_registry.global`.
-fn global(mut out: std.bytes.Bytes, registry: u32, name: u32, interface: str, version: u32) {
-    out.push_u32_le(registry)
-    out.push_u32_le((8 + 4 + 4 + padded(interface) + 4) * 65536)
-    out.push_u32_le(name)
-    push_string(mut out, interface)
-    out.push_u32_le(version)
-}
-
-/// Forgets an object and tells the client its id is free again.
-fn forget(mut s: Server, id: u32) {
-    let _ = s.kinds.remove(id)
-    message(mut s.out, DISPLAY, 1, [id])
-}
-
-fn release_pool(mut s: Server, id: u32) needs { Sys } {
-    if s.pools.lookup(id) is .Some(pool) {
-        if pool.destroyed && pool.buffers == 0 {
-            let _ = Sys.munmap(pool.address, pool.size)
-            let _ = s.pools.remove(id)
-        }
-    }
-}
-
-/// Copies the client's pixels to the top left of the screen.
-fn blit(screen: u64, source: u64, buffer: Buffer) needs { std.Unsafe } {
-    let width = if buffer.width < WIDTH { buffer.width } else { WIDTH }
-    let height = if buffer.height < HEIGHT { buffer.height } else { HEIGHT }
-    for y in 0..height {
-        let from = source + buffer.offset.to_u64() + y.to_u64() * buffer.stride.to_u64()
-        let row = (y * WIDTH).to_u64()
-        for x in 0..width {
-            write_word(screen, row + x.to_u64(), read_word(from, x.to_u64()))
-        }
-    }
-}
-
-/// Handles one request from the client.
-fn request(mut s: Server, mut host: Host, m: Message) needs { Sys, std.Unsafe } {
-    let kind = s.kinds.lookup(m.object) ?? 0
-    let a = m.args.view_of()
-    if kind == DISPLAY && m.opcode == 0 {
-        message(mut s.out, a[0], 0, [0])
-        message(mut s.out, DISPLAY, 1, [a[0]])
-    } else if kind == DISPLAY && m.opcode == 1 {
-        s.kinds.insert(a[0], REGISTRY)
-        global(mut s.out, a[0], 1, "wl_compositor", 6)
-        global(mut s.out, a[0], 2, "wl_shm", 1)
-        global(mut s.out, a[0], 3, "zwlr_layer_shell_v1", 1)
-    } else if kind == REGISTRY && m.opcode == 0 {
-        // name, interface string, version, new id: the id is the last word.
-        let bound = if a[0] == 1 { COMPOSITOR } else if a[0] == 2 { SHM } else { LAYER_SHELL }
-        s.kinds.insert(a[a.len() - 1], bound)
-    } else if kind == COMPOSITOR && m.opcode == 0 {
-        s.kinds.insert(a[0], SURFACE)
-    } else if kind == LAYER_SHELL && m.opcode == 0 {
-        s.kinds.insert(a[0], LAYER_SURFACE)
-        s.layer = a[0]
-    } else if kind == LAYER_SURFACE && m.opcode == 0 {
-        s.wanted_width = a[0]
-        s.wanted_height = a[1]
-    } else if kind == SHM && m.opcode == 0 {
-        if s.fds.is_empty() { return }
-        let fd = s.fds[0]
-        let rest: Vec<i32> = []
-        for i in 1..s.fds.len() { rest.push(s.fds[i]) }
-        s.fds = rest
-        let address = Sys.mmap(0, a[1].to_u64(), 1, 1, fd, 0)
-        let _ = Sys.close(fd)
-        s.kinds.insert(a[0], POOL)
-        if address != FAILED {
-            s.pools.insert(a[0], Pool { address: address, size: a[1].to_u64(), buffers: 0, destroyed: false })
-        }
-    } else if kind == POOL && m.opcode == 0 {
-        s.kinds.insert(a[0], BUFFER)
-        s.buffers.insert(a[0], Buffer { pool: m.object, offset: a[1], width: a[2], height: a[3], stride: a[4] })
-        if s.pools.lookup(m.object) is .Some(pool) {
-            s.pools.insert(m.object, Pool { address: pool.address, size: pool.size, buffers: pool.buffers + 1, destroyed: pool.destroyed })
-        }
-    } else if kind == POOL && m.opcode == 1 {
-        if s.pools.lookup(m.object) is .Some(pool) {
-            s.pools.insert(m.object, Pool { address: pool.address, size: pool.size, buffers: pool.buffers, destroyed: true })
-        }
-        release_pool(mut s, m.object)
-        forget(mut s, m.object)
-    } else if kind == BUFFER && m.opcode == 0 {
-        if s.buffers.remove(m.object) is .Some(buffer) {
-            if s.pools.lookup(buffer.pool) is .Some(pool) {
-                s.pools.insert(buffer.pool, Pool { address: pool.address, size: pool.size, buffers: pool.buffers - 1, destroyed: pool.destroyed })
-                release_pool(mut s, buffer.pool)
-            }
-        }
-        forget(mut s, m.object)
-    } else if kind == SURFACE && m.opcode == 1 {
-        s.attached = a[0]
-    } else if kind == SURFACE && m.opcode == 3 {
-        s.kinds.insert(a[0], CALLBACK)
-        s.frames.push(a[0])
-    } else if kind == SURFACE && m.opcode == 6 {
-        commit(mut s, mut host)
-    }
-}
-
-/// `wl_surface.commit`: configure the surface the first time, then show what it draws.
-fn commit(mut s: Server, mut host: Host) needs { Sys, std.Unsafe } {
-    if s.buffers.lookup(s.attached) is .Some(buffer) {
-        if s.pools.lookup(buffer.pool) is .Some(pool) {
-            blit(host.pixels, pool.address, buffer)
-            host.dirty = true
-        }
-        // The pixels are copied, so the client can have its buffer back.
-        message(mut s.out, s.attached, 0, [])
-        s.attached = 0
-        for callback in s.frames {
-            message(mut s.out, callback, 0, [0])
-            message(mut s.out, DISPLAY, 1, [callback])
-        }
-        s.frames.clear()
-    } else if !s.configured && s.layer != 0 {
-        let width = if s.wanted_width == 0 { WIDTH } else { s.wanted_width }
-        let height = if s.wanted_height == 0 { HEIGHT } else { s.wanted_height }
-        message(mut s.out, s.layer, 0, [1, width, height])
-        s.configured = true
-    }
-}
-
-/// Waits until one of the three descriptors has something. Returns a bit per descriptor.
-fn wait(set: u64, host: i32, listener: i32, client: i32) -> u32 needs { Sys, std.Unsafe } {
-    let fds: [i32; 3] = [host, listener, client]
-    for i in 0..3 {
-        // struct pollfd: descriptor, then events (POLLIN) and returned events. -1 is ignored.
+/// Waits for any of the descriptors. Returns, for each, whether it has something.
+fn wait(set: u64, fds: [i32], timeout_ms: i32) -> Vec<bool> needs { Sys, std.Unsafe } {
+    for i in 0..fds.len() {
+        // struct pollfd: descriptor, then events (POLLIN) and returned events.
         write_word(set, i * 2, fds[i].to_u32())
         write_word(set, i * 2 + 1, 1)
     }
-    if Sys.poll(set, 3, -1) <= 0 { return 0 }
-    let ready: u32 = 0
-    if read_word(set, 1) >= 65536 { ready += 1 }
-    if read_word(set, 3) >= 65536 { ready += 2 }
-    if read_word(set, 5) >= 65536 { ready += 4 }
+    let count = Sys.poll(set, fds.len(), timeout_ms)
+    let ready: Vec<bool> = []
+    for i in 0..fds.len() { ready.push(count > 0 && read_word(set, i * 2 + 1) >= 65536) }
     ready
-}
-
-fn serve(host_path: str, path: str, screenshot: str) needs { Sys, std.Unsafe, std.os.Libc, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.os.Errno } {
-    let desktop = std.os.unix_connect(host_path)?
-    defer std.os.close_quiet(move desktop)
-    let host = Host { fd: desktop.borrow().raw_fd(), out: std.bytes.Bytes.new() }
-    let from_host = scratch()
-    if !open_window(mut host, desktop.borrow(), from_host)? {
-        std.sys.Stdio.eprintln("could not open a window on the host compositor")
-        return
-    }
-
-    let listener = std.os.unix_listen(path, 1)?
-    defer std.os.close_quiet(move listener)
-    std.sys.Stdio.eprintln("listening on $path")
-
-    // Paint the empty screen.
-    for i in 0..(WIDTH * HEIGHT).to_u64() { write_word(host.pixels, i, BACKGROUND) }
-
-    let set = Sys.malloc(24)
-    let listen_fd = listener.borrow().raw_fd()
-    // Nothing connected yet: only the window and the listening socket to watch.
-    loop {
-        present(mut host)
-        flush(mut host, desktop.borrow())?
-        if host.closed { return }
-        let ready = wait(set, host.fd, listen_fd, -1)
-        if ready % 2 == 1 && !host_events(mut host, from_host) { return }
-        if ready / 2 % 2 == 1 { break }
-        continue()
-    }
-
-    let client = std.os.unix_accept(listener)?
-    defer std.os.close_quiet(move client)
-    let client_fd = client.borrow().raw_fd()
-    let from_client = scratch()
-    let s = Server { out: std.bytes.Bytes.new() }
-    s.kinds.insert(DISPLAY, DISPLAY)
-    loop {
-        present(mut host)
-        flush(mut host, desktop.borrow())?
-        if host.closed { break }
-        let ready = wait(set, host.fd, -1, client_fd)
-        if ready % 2 == 1 && !host_events(mut host, from_host) { break }
-        if ready / 4 % 2 == 1 {
-            if !receive(client_fd, from_client, mut s.words, mut s.fds) { break }
-            loop {
-                let .Some(m) = next_message(mut s.words) else { break }
-                request(mut s, mut host, m)
-                continue()
-            }
-            if !s.out.is_empty() {
-                let sent = std.os.Libc.write(client_fd, s.out.view_of())?
-                if sent.to_u64() != s.out.len() { break }
-                s.out.clear()
-            }
-            if !screenshot.is_empty() { save(host.pixels, screenshot)? }
-        }
-        continue()
-    }
 }
 
 /// Reads and handles what the host sent. False when it hung up.
@@ -251,6 +29,129 @@ fn host_events(mut host: Host, from_host: Scratch) -> bool needs { Sys, std.Unsa
         continue()
     }
     true
+}
+
+/// Reads and handles the requests of one client.
+fn serve_client(mut c: Client, mut seat: Seat, s: Scratch) needs { Sys, std.Unsafe } {
+    if !receive(c.fd, s, mut c.words, mut c.fds) {
+        c.alive = false
+        return
+    }
+    loop {
+        let .Some(m) = next_message(mut c.words) else { break }
+        request(mut c, mut seat, s, m)
+        continue()
+    }
+}
+
+/// `WM_CLICK="x y"` clicks there two seconds after starting, to test without a mouse.
+fn scripted_click(text: str) -> Option<(u32, u32)> {
+    let parts = text.split(" ")
+    if parts.len() != 2 { return .None }
+    try {
+        .Some((std.num.parse_u64(parts[0])?.to_u32(), std.num.parse_u64(parts[1])?.to_u32()))
+    } catch {
+        _ => .None
+    }
+}
+
+fn serve(host_path: str, path: str, screenshot: str, click: str, debug: bool) needs { Sys, std.Unsafe, std.os.Libc, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.os.Errno } {
+    let desktop = std.os.unix_connect(host_path)?
+    defer std.os.close_quiet(move desktop)
+    let host = Host { fd: desktop.borrow().raw_fd(), out: std.bytes.Bytes.new() }
+    let from_host = scratch()
+    if !open_window(mut host, desktop.borrow(), from_host)? {
+        std.sys.Stdio.eprintln("could not open a window on the host compositor")
+        return
+    }
+
+    let listener = std.os.unix_listen(path, 8)?
+    defer std.os.close_quiet(move listener)
+    let listen_fd = listener.borrow().raw_fd()
+    std.sys.Stdio.eprintln("listening on $path")
+
+    let set = Sys.malloc((MAX_CLIENTS + 2) * 8)
+    let from_client = scratch()
+    let clients: Vec<Client> = []
+    let seat = Seat {}
+    let next_id: u32 = 1
+    let changed = true
+    let frames: u64 = 0
+    let pending = scripted_click(click)
+    let started = Sys.time(0)
+    loop {
+        if changed && free_buffer(host) is .Some(i) {
+            arrange(mut clients)
+            let pixels = buffer_pixels(host, i)
+            compose(clients, pixels)
+            present(mut host, i)
+            changed = false
+            frames += 1
+            if debug { std.sys.Stdio.eprintln("frame $frames in buffer $i") }
+            if !screenshot.is_empty() { save(pixels, screenshot)? }
+        }
+        focus_keyboard(mut clients, mut seat)
+        for c in mut clients { flush_client(mut c) }
+        flush(mut host, desktop.borrow())?
+        if host.closed { break }
+
+        let watched: Vec<i32> = [host.fd, listen_fd]
+        for c in clients { watched.push(c.fd) }
+        let timeout: i32 = if pending.is_some() { 200 } else { -1 }
+        let ready = wait(set, watched.view_of(), timeout)
+
+        if ready[0] {
+            if !host_events(mut host, from_host) { break }
+            for i in 0..host.inputs.len() {
+                let m = Message { object: host.inputs[i].object, opcode: host.inputs[i].opcode, args: host.inputs[i].args.clone() }
+                input(mut clients, mut seat, mut host.fds, from_client, host.ids.pointer, m)
+            }
+            host.inputs.clear()
+        }
+        for i in 0..clients.len() {
+            if ready[i + 2] {
+                for c in mut clients {
+                    if c.fd == watched[i + 2] { serve_client(mut c, mut seat, from_client) }
+                }
+                changed = true
+            }
+        }
+        if ready[1] {
+            let fd = Sys.accept4(listen_fd, 0, 0, 0)
+            if fd >= 0 && clients.len() < MAX_CLIENTS {
+                let c = Client { id: next_id, fd: fd, out: std.bytes.Bytes.new() }
+                c.kinds.insert(DISPLAY, DISPLAY)
+                clients.push(move c)
+                next_id += 1
+            } else if fd >= 0 {
+                let _ = Sys.close(fd)
+            }
+        }
+        if pending is .Some(point) {
+            if Sys.time(0) >= started + 2 {
+                seat.x = point.0 * 256
+                seat.y = point.1 * 256
+                pointer_moved(mut clients, mut seat)
+                // BTN_LEFT, pressed and released.
+                button(mut clients, mut seat, 0x110, 1)
+                button(mut clients, mut seat, 0x110, 0)
+                pending = .None
+            }
+        }
+
+        let kept: Vec<Client> = []
+        for c in move clients {
+            if c.alive {
+                kept.push(move c)
+            } else {
+                drop_client(mut c)
+                changed = true
+            }
+        }
+        clients = kept
+        continue()
+    }
+    for c in mut clients { drop_client(mut c) }
 }
 
 /// Saves the screen as a binary PPM, to check it without looking.
@@ -285,7 +186,7 @@ pub fn main() -> u8 {
                     if args.is_empty() { return 2 }
                     let screenshot = if args.len() > 1 { args[1].clone() } else { "" }
                     try {
-                        serve(host, args[0], screenshot)?
+                        serve(host, args[0], screenshot, std.sys.Env.var("WM_CLICK") ?? "", std.sys.Env.var("WM_DEBUG").is_some())?
                         0
                     } catch {
                         _ => 1

@@ -95,6 +95,15 @@ which produces an `EVENT_TICK`.
 - A Wayland server built only this way serves a real client, nested in a window: see
   `compositor/`.
 
+## Compositor notes
+
+- New Wayland object ids must be consecutive. Allocate them in the order they are sent,
+  never as fixed constants, or the host answers `invalid arguments`.
+- The host keeps a `wl_buffer` until it gets another one, so a window needs two.
+- `WM_DEBUG=1` prints each presented frame, `WM_CLICK="x y"` clicks after two seconds.
+- The `screenshot` argument shows what the compositor composed, not what the host window
+  displays. A frozen window looks fine there: check the frame count too.
+
 ## Testing notifications
 
 Inside the `dbus-run-session` below, start `./clot notify`, then use `notify-send`.

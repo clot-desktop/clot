@@ -1,5 +1,5 @@
 Package {
     name: "wm"
     entry: "wm.main"
-    ffi: Ffi { symbols: ["recvmsg", "sendmsg", "malloc", "mmap", "munmap", "close", "poll", "memfd_create", "ftruncate"] }
+    ffi: Ffi { symbols: ["recvmsg", "sendmsg", "send", "accept4", "time", "malloc", "mmap", "munmap", "close", "poll", "memfd_create", "ftruncate"] }
 }

@@ -1,27 +1,46 @@
 /// Our own window inside the running desktop: a small Wayland client of the host compositor.
 namespace wm
 
-// Object ids we create on the host.
+// Object ids we create on the host. The protocol wants new ids in order, with no gaps, so
+// only the first two can be fixed.
 const H_REGISTRY: u32 = 2
 const H_SYNC: u32 = 3
-const H_COMPOSITOR: u32 = 4
-const H_SHM: u32 = 5
-const H_WM_BASE: u32 = 6
-const H_SURFACE: u32 = 7
-const H_XDG_SURFACE: u32 = 8
-const H_TOPLEVEL: u32 = 9
-const H_POOL: u32 = 10
-const H_BUFFER: u32 = 11
+
+/// The ids of our objects, 0 until created.
+@derive(Copy)
+struct Ids {
+    compositor: u32 = 0
+    shm: u32 = 0
+    wm_base: u32 = 0
+    seat: u32 = 0
+    surface: u32 = 0
+    xdg_surface: u32 = 0
+    toplevel: u32 = 0
+    pool: u32 = 0
+    buffers: [u32; 2] = [0, 0]
+    pointer: u32 = 0
+    keyboard: u32 = 0
+    next: u32 = 4
+}
+
+fn take(mut ids: Ids) -> u32 {
+    let id = ids.next
+    ids.next += 1
+    id
+}
 
 struct Host {
     fd: i32
     words: Vec<u32> = []
     fds: Vec<i32> = []
     out: std.bytes.Bytes
+    inputs: Vec<Message> = []
+    ids: Ids = Ids {}
     pixels: u64 = 0
     ready: bool = false
-    busy: bool = false
-    dirty: bool = true
+    /// The host keeps a buffer until it gets another one, so there are two.
+    busy: [bool; 2] = [false, false]
+    shown: u32 = 0
     closed: bool = false
 }
 
@@ -42,40 +61,67 @@ fn flush(mut host: Host, socket: std.os.BorrowedFd) needs { std.os.Libc } fails 
 
 /// Handles one event from the host compositor.
 fn host_event(mut host: Host, m: Message) needs { std.sys.Stdio } {
+    let ids = host.ids
     if m.object == 1 && m.opcode == 0 {
         let text = read_string(m.args.view_of(), 2)
         std.sys.Stdio.eprintln("host error on object ${m.args[0]}: $text")
         host.closed = true
     } else if m.object == H_REGISTRY && m.opcode == 0 {
         let interface = read_string(m.args.view_of(), 1)
-        if interface == "wl_compositor" { bind(mut host.out, m.args[0], interface, 4, H_COMPOSITOR) }
-        if interface == "wl_shm" { bind(mut host.out, m.args[0], interface, 1, H_SHM) }
-        if interface == "xdg_wm_base" { bind(mut host.out, m.args[0], interface, 1, H_WM_BASE) }
+        if interface == "wl_compositor" {
+            host.ids.compositor = take(mut host.ids)
+            bind(mut host.out, m.args[0], interface, 4, host.ids.compositor)
+        } else if interface == "wl_shm" {
+            host.ids.shm = take(mut host.ids)
+            bind(mut host.out, m.args[0], interface, 1, host.ids.shm)
+        } else if interface == "xdg_wm_base" {
+            host.ids.wm_base = take(mut host.ids)
+            bind(mut host.out, m.args[0], interface, 1, host.ids.wm_base)
+        } else if interface == "wl_seat" && ids.seat == 0 {
+            host.ids.seat = take(mut host.ids)
+            bind(mut host.out, m.args[0], interface, 1, host.ids.seat)
+        }
     } else if m.object == H_SYNC {
         // All globals are bound: make the window.
-        message(mut host.out, H_COMPOSITOR, 0, [H_SURFACE])
-        message(mut host.out, H_WM_BASE, 2, [H_XDG_SURFACE, H_SURFACE])
-        message(mut host.out, H_XDG_SURFACE, 1, [H_TOPLEVEL])
-        host.out.push_u32_le(H_TOPLEVEL)
+        host.ids.surface = take(mut host.ids)
+        host.ids.xdg_surface = take(mut host.ids)
+        host.ids.toplevel = take(mut host.ids)
+        message(mut host.out, host.ids.compositor, 0, [host.ids.surface])
+        message(mut host.out, host.ids.wm_base, 2, [host.ids.xdg_surface, host.ids.surface])
+        message(mut host.out, host.ids.xdg_surface, 1, [host.ids.toplevel])
+        host.out.push_u32_le(host.ids.toplevel)
         host.out.push_u32_le((8 + 4 + padded("Clot compositor")) * 65536 + 2)
         push_string(mut host.out, "Clot compositor")
-        message(mut host.out, H_SURFACE, 6, [])
-    } else if m.object == H_WM_BASE && m.opcode == 0 {
-        message(mut host.out, H_WM_BASE, 3, [m.args[0]])
-    } else if m.object == H_XDG_SURFACE && m.opcode == 0 {
-        message(mut host.out, H_XDG_SURFACE, 4, [m.args[0]])
+        message(mut host.out, host.ids.surface, 6, [])
+    } else if m.object == ids.wm_base && m.opcode == 0 {
+        message(mut host.out, ids.wm_base, 3, [m.args[0]])
+    } else if m.object == ids.xdg_surface && m.opcode == 0 {
+        message(mut host.out, ids.xdg_surface, 4, [m.args[0]])
         host.ready = true
-        host.dirty = true
-    } else if m.object == H_TOPLEVEL && m.opcode == 1 {
+    } else if m.object == ids.toplevel && m.opcode == 1 {
         host.closed = true
-    } else if m.object == H_BUFFER && m.opcode == 0 {
-        host.busy = false
+    } else if m.object == ids.buffers[0] && m.opcode == 0 {
+        host.busy[0] = false
+    } else if m.object == ids.buffers[1] && m.opcode == 0 {
+        host.busy[1] = false
+    } else if m.object == ids.seat && m.opcode == 0 {
+        // wl_seat.capabilities: 1 pointer, 2 keyboard.
+        if m.args[0] % 2 == 1 && ids.pointer == 0 {
+            host.ids.pointer = take(mut host.ids)
+            message(mut host.out, ids.seat, 0, [host.ids.pointer])
+        }
+        if m.args[0] / 2 % 2 == 1 && ids.keyboard == 0 {
+            host.ids.keyboard = take(mut host.ids)
+            message(mut host.out, ids.seat, 1, [host.ids.keyboard])
+        }
+    } else if m.object != 0 && (m.object == ids.pointer || m.object == ids.keyboard) {
+        host.inputs.push(Message { object: m.object, opcode: m.opcode, args: m.args.clone() })
     }
 }
 
 /// Creates the shared framebuffer and asks the host for its globals.
 fn open_window(mut host: Host, socket: std.os.BorrowedFd, s: Scratch) -> bool needs { Sys, std.Unsafe, std.os.Libc, std.sys.Stdio } fails { std.os.Errno } {
-    let size = (WIDTH * HEIGHT * 4).to_u64()
+    let size = (WIDTH * HEIGHT * 4).to_u64() * 2
     let memory = Sys.memfd_create(c"clot-compositor", 1)
     if memory < 0 || Sys.ftruncate(memory, size.to_i64()) != 0 { return false }
     host.pixels = Sys.mmap(0, size, 3, 1, memory, 0)
@@ -98,20 +144,42 @@ fn open_window(mut host: Host, socket: std.os.BorrowedFd, s: Scratch) -> bool ne
     }
     flush(mut host, socket)?
     // wl_shm.create_pool(id, fd, size): the descriptor travels beside the message.
-    let pool: Vec<u32> = [H_SHM, 16 * 65536, H_POOL, size.to_u32()]
+    host.ids.pool = take(mut host.ids)
+    let pool: Vec<u32> = [host.ids.shm, 16 * 65536, host.ids.pool, size.to_u32()]
     if !send_with_fd(host.fd, s, pool.view_of(), memory) { return false }
     let _ = Sys.close(memory)
-    message(mut host.out, H_POOL, 0, [H_BUFFER, 0, WIDTH, HEIGHT, WIDTH * 4, 1])
+    for i in 0..2 {
+        host.ids.buffers[i] = take(mut host.ids)
+        let offset = i.to_u32() * WIDTH * HEIGHT * 4
+        message(mut host.out, host.ids.pool, 0, [host.ids.buffers[i], offset, WIDTH, HEIGHT, WIDTH * 4, 1])
+    }
     flush(mut host, socket)?
     !host.closed
 }
 
-/// Shows the framebuffer, once the host has released the previous frame.
-fn present(mut host: Host) {
-    if !host.ready || host.busy || !host.dirty { return }
-    message(mut host.out, H_SURFACE, 1, [H_BUFFER, 0, 0])
-    message(mut host.out, H_SURFACE, 2, [0, 0, WIDTH, HEIGHT])
-    message(mut host.out, H_SURFACE, 6, [])
-    host.busy = true
-    host.dirty = false
+/// Which buffer can be drawn into now, if any.
+fn free_buffer(host: Host) -> Option<u32> {
+    if !host.ready {
+        .None
+    } else if !host.busy[0] && (host.shown != 0 || !host.busy[1]) {
+        .Some(0)
+    } else if !host.busy[1] {
+        .Some(1)
+    } else {
+        .None
+    }
+}
+
+/// Where the pixels of buffer `i` start.
+fn buffer_pixels(host: Host, i: u32) -> u64 {
+    host.pixels + i.to_u64() * (WIDTH * HEIGHT * 4).to_u64()
+}
+
+/// Shows buffer `i` in the window.
+fn present(mut host: Host, i: u32) {
+    message(mut host.out, host.ids.surface, 1, [host.ids.buffers[i.to_u64()], 0, 0])
+    message(mut host.out, host.ids.surface, 2, [0, 0, WIDTH, HEIGHT])
+    message(mut host.out, host.ids.surface, 6, [])
+    host.busy[i.to_u64()] = true
+    host.shown = i
 }

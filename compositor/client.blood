@@ -1,0 +1,249 @@
+/// The apps connected to us, and what each of their requests does.
+namespace wm
+
+// What each object id a client creates stands for.
+const DISPLAY: u32 = 1
+const REGISTRY: u32 = 2
+const COMPOSITOR: u32 = 3
+const SHM: u32 = 4
+const LAYER_SHELL: u32 = 5
+const SURFACE: u32 = 6
+const LAYER_SURFACE: u32 = 7
+const POOL: u32 = 8
+const BUFFER: u32 = 9
+const SEAT: u32 = 10
+
+/// Shared memory of a client. It is unmapped once the pool and its buffers are all gone.
+@derive(Copy)
+struct Pool { address: u64, size: u64, buffers: u32, destroyed: bool }
+
+@derive(Copy)
+struct Buffer { pool: u32, offset: u32, width: u32, height: u32, stride: u32 }
+
+struct Client {
+    id: u32
+    fd: i32
+    out: std.bytes.Bytes
+    alive: bool = true
+    kinds: Map<u32, u32> = Map.new()
+    pools: Map<u32, Pool> = Map.new()
+    buffers: Map<u32, Buffer> = Map.new()
+    words: Vec<u32> = []
+    fds: Vec<i32> = []
+    surfaces: Vec<Surface> = []
+    pointer: u32 = 0
+    keyboard: u32 = 0
+}
+
+/// `wl_registry.global`.
+fn global(mut out: std.bytes.Bytes, registry: u32, name: u32, interface: str, version: u32) {
+    out.push_u32_le(registry)
+    out.push_u32_le((8 + 4 + 4 + padded(interface) + 4) * 65536)
+    out.push_u32_le(name)
+    push_string(mut out, interface)
+    out.push_u32_le(version)
+}
+
+/// Forgets an object and tells the client its id is free again.
+fn forget(mut c: Client, id: u32) {
+    let _ = c.kinds.remove(id)
+    message(mut c.out, DISPLAY, 1, [id])
+}
+
+fn release_pool(mut c: Client, id: u32) needs { Sys } {
+    if c.pools.lookup(id) is .Some(pool) {
+        if pool.destroyed && pool.buffers == 0 {
+            let _ = Sys.munmap(pool.address, pool.size)
+            let _ = c.pools.remove(id)
+        }
+    }
+}
+
+fn change_pool(mut c: Client, id: u32, added: u32, removed: u32, destroyed: bool) {
+    if c.pools.lookup(id) is .Some(p) {
+        c.pools.insert(id, Pool { address: p.address, size: p.size, buffers: p.buffers + added - removed, destroyed: p.destroyed || destroyed })
+    }
+}
+
+fn flush_client(mut c: Client) needs { Sys } {
+    if c.out.is_empty() || !c.alive { return }
+    if Sys.send(c.fd, c.out.view_of(), NO_SIGNAL) != c.out.len().to_i64() { c.alive = false }
+    c.out.clear()
+}
+
+/// Releases everything a client that left was holding.
+fn drop_client(mut c: Client) needs { Sys } {
+    for pool in c.pools.keys_view() {
+        if c.pools.lookup(pool) is .Some(p) {
+            let _ = Sys.munmap(p.address, p.size)
+        }
+    }
+    for i in 0..c.fds.len() {
+        let _ = Sys.close(c.fds[i])
+    }
+    let _ = Sys.close(c.fd)
+}
+
+/// Handles one request.
+fn request(mut c: Client, mut seat: Seat, s: Scratch, m: Message) needs { Sys, std.Unsafe } {
+    let kind = c.kinds.lookup(m.object) ?? 0
+    let a = m.args.view_of()
+    if kind == DISPLAY && m.opcode == 0 {
+        message(mut c.out, a[0], 0, [0])
+        message(mut c.out, DISPLAY, 1, [a[0]])
+    } else if kind == DISPLAY && m.opcode == 1 {
+        c.kinds.insert(a[0], REGISTRY)
+        global(mut c.out, a[0], 1, "wl_compositor", 6)
+        global(mut c.out, a[0], 2, "wl_shm", 1)
+        global(mut c.out, a[0], 3, "zwlr_layer_shell_v1", 1)
+        global(mut c.out, a[0], 4, "wl_seat", 1)
+    } else if kind == REGISTRY && m.opcode == 0 {
+        // name, interface string, version, new id: the id is the last word.
+        let id = a[a.len() - 1]
+        let bound = if a[0] == 1 { COMPOSITOR } else if a[0] == 2 { SHM } else if a[0] == 3 { LAYER_SHELL } else { SEAT }
+        c.kinds.insert(id, bound)
+        if bound == SEAT {
+            // Capabilities: pointer and, if the host has one, keyboard.
+            let capabilities: u32 = if seat.keymap_fd >= 0 { 3 } else { 1 }
+            message(mut c.out, id, 0, [capabilities])
+        }
+    } else if kind == SEAT && m.opcode == 0 {
+        c.pointer = a[0]
+    } else if kind == SEAT && m.opcode == 1 {
+        c.keyboard = a[0]
+        send_keymap(mut c, seat, s)
+    } else if kind == COMPOSITOR && m.opcode == 0 {
+        c.kinds.insert(a[0], SURFACE)
+        c.surfaces.push(Surface { id: a[0], frames: [], pixels: [] })
+    } else if kind == LAYER_SHELL && m.opcode == 0 {
+        // new id, surface, output, layer, namespace
+        c.kinds.insert(a[0], LAYER_SURFACE)
+        for sf in mut c.surfaces {
+            if sf.id == a[1] {
+                sf.role = a[0]
+                sf.layer = a[3]
+            }
+        }
+    } else if kind == LAYER_SURFACE {
+        if m.opcode == 7 {
+            for sf in mut c.surfaces {
+                if sf.role == m.object {
+                    sf.role = 0
+                    sf.mapped = false
+                }
+            }
+            forget(mut c, m.object)
+        } else {
+            for sf in mut c.surfaces {
+                if sf.role == m.object { layer_request(mut sf, m.opcode, a) }
+            }
+        }
+    } else if kind == SHM && m.opcode == 0 {
+        if c.fds.is_empty() { return }
+        let fd = c.fds[0]
+        let rest: Vec<i32> = []
+        for i in 1..c.fds.len() { rest.push(c.fds[i]) }
+        c.fds = rest
+        let address = Sys.mmap(0, a[1].to_u64(), 1, 1, fd, 0)
+        let _ = Sys.close(fd)
+        c.kinds.insert(a[0], POOL)
+        if address != FAILED {
+            c.pools.insert(a[0], Pool { address: address, size: a[1].to_u64(), buffers: 0, destroyed: false })
+        }
+    } else if kind == POOL && m.opcode == 0 {
+        c.kinds.insert(a[0], BUFFER)
+        c.buffers.insert(a[0], Buffer { pool: m.object, offset: a[1], width: a[2], height: a[3], stride: a[4] })
+        change_pool(mut c, m.object, 1, 0, false)
+    } else if kind == POOL && m.opcode == 1 {
+        change_pool(mut c, m.object, 0, 0, true)
+        release_pool(mut c, m.object)
+        forget(mut c, m.object)
+    } else if kind == BUFFER && m.opcode == 0 {
+        if c.buffers.remove(m.object) is .Some(buffer) {
+            change_pool(mut c, buffer.pool, 0, 1, false)
+            release_pool(mut c, buffer.pool)
+        }
+        forget(mut c, m.object)
+    } else if kind == SURFACE && m.opcode == 0 {
+        let kept: Vec<Surface> = []
+        for sf in move std.mem.take(mut c.surfaces) {
+            if sf.id != m.object { kept.push(move sf) }
+        }
+        c.surfaces = kept
+        forget(mut c, m.object)
+    } else if kind == SURFACE {
+        for sf in mut c.surfaces {
+            if sf.id != m.object { continue }
+            if m.opcode == 1 {
+                sf.attached = a[0]
+                sf.has_attach = true
+            } else if m.opcode == 3 {
+                sf.frames.push(a[0])
+            } else if m.opcode == 6 {
+                commit(mut sf, mut c.out, c.buffers, c.pools)
+            }
+        }
+    }
+}
+
+/// Requests on a layer surface that change where it goes.
+fn layer_request(mut sf: Surface, opcode: u32, a: [u32]) {
+    if opcode == 0 {
+        sf.want_width = a[0]
+        sf.want_height = a[1]
+    } else if opcode == 1 {
+        sf.anchor = a[0]
+    } else if opcode == 2 {
+        // A signed number: negative means "ignore what others reserve".
+        sf.exclusive = a[0]
+    } else if opcode == 3 {
+        sf.margin_top = a[0]
+        sf.margin_right = a[1]
+        sf.margin_bottom = a[2]
+        sf.margin_left = a[3]
+    } else if opcode == 4 {
+        sf.interactive = a[0] != 0
+    }
+}
+
+/// `wl_surface.commit`: takes the new pixels, then tells the client its size if it changed.
+fn commit(mut sf: Surface, mut out: std.bytes.Bytes, buffers: Map<u32, Buffer>, pools: Map<u32, Pool>) needs { std.Unsafe } {
+    if sf.has_attach {
+        sf.has_attach = false
+        if sf.attached == 0 {
+            sf.mapped = false
+        } else if buffers.lookup(sf.attached) is .Some(buffer) {
+            if pools.lookup(buffer.pool) is .Some(pool) {
+                copy_pixels(mut sf, pool.address, buffer)
+                sf.mapped = true
+            }
+            // The pixels are copied, so the client can have its buffer back.
+            message(mut out, sf.attached, 0, [])
+        }
+    }
+    for callback in sf.frames {
+        message(mut out, callback, 0, [0])
+        message(mut out, DISPLAY, 1, [callback])
+    }
+    sf.frames.clear()
+    if sf.role != 0 {
+        let (width, height) = size_for(sf)
+        if width != sf.sent_width || height != sf.sent_height {
+            message(mut out, sf.role, 0, [1, width, height])
+            sf.sent_width = width
+            sf.sent_height = height
+        }
+    }
+}
+
+fn copy_pixels(mut sf: Surface, source: u64, buffer: Buffer) needs { std.Unsafe } {
+    let width = min(buffer.width, WIDTH)
+    let height = min(buffer.height, HEIGHT)
+    sf.pixels.clear()
+    for y in 0..height {
+        let from = source + buffer.offset.to_u64() + y.to_u64() * buffer.stride.to_u64()
+        for x in 0..width { sf.pixels.push(read_word(from, x.to_u64())) }
+    }
+    sf.width = width
+    sf.height = height
+}

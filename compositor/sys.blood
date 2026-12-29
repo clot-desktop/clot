@@ -4,6 +4,9 @@ namespace wm
 extern service Sys {
     fn recvmsg(fd: i32, mut msg: MsgHdr, flags: i32) -> i64 = "recvmsg"
     fn sendmsg(fd: i32, mut msg: MsgHdr, flags: i32) -> i64 = "sendmsg"
+    fn send(fd: i32, bytes: [u8], flags: i32) -> i64 = "send"
+    fn accept4(fd: i32, address: u64, length: u64, flags: i32) -> i32 = "accept4"
+    fn time(address: u64) -> i64 = "time"
     fn malloc(size: u64) -> u64 = "malloc"
     fn mmap(addr: u64, len: u64, prot: i32, flags: i32, fd: i32, offset: i64) -> u64 = "mmap"
     fn munmap(addr: u64, len: u64) -> i32 = "munmap"
@@ -30,6 +33,8 @@ struct MsgHdr {
 const DATA_SIZE: u64 = 65536
 const CONTROL_SIZE: u64 = 512
 const FAILED: u64 = 0xffffffffffffffff
+/// A peer that hung up gives an error instead of killing us with SIGPIPE.
+const NO_SIGNAL: i32 = 0x4000
 
 fn read_word(address: u64, index: u64) -> u32 needs { std.Unsafe } {
     std.ffi.MutPtr.from_raw<u32>(address).read_at(index)
@@ -77,7 +82,7 @@ fn send_with_fd(fd: i32, s: Scratch, words: [u32], passed: i32) -> bool needs { 
     write_word(s.control, 4, passed.to_u32())
     write_word(s.control, 5, 0)
     let msg = MsgHdr { name: 0, namelen: 0, pad: 0, iov: s.iov, iovlen: 1, control: s.control, controllen: 24, flags: 0, pad2: 0 }
-    Sys.sendmsg(fd, mut msg, 0) == (words.len() * 4).to_i64()
+    Sys.sendmsg(fd, mut msg, NO_SIGNAL) == (words.len() * 4).to_i64()
 }
 
 /// One message taken from a stream of words.

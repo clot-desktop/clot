@@ -1,0 +1,135 @@
+/// Where each surface goes, and painting them onto our screen.
+namespace wm
+
+struct Surface {
+    id: u32
+    role: u32 = 0
+    layer: u32 = 0
+    anchor: u32 = 0
+    want_width: u32 = 0
+    want_height: u32 = 0
+    exclusive: u32 = 0
+    margin_top: u32 = 0
+    margin_right: u32 = 0
+    margin_bottom: u32 = 0
+    margin_left: u32 = 0
+    interactive: bool = false
+    sent_width: u32 = 0
+    sent_height: u32 = 0
+    x: u32 = 0
+    y: u32 = 0
+    width: u32 = 0
+    height: u32 = 0
+    mapped: bool = false
+    attached: u32 = 0
+    has_attach: bool = false
+    frames: Vec<u32>
+    pixels: Vec<u32>
+}
+
+const TOP: u32 = 1
+const BOTTOM: u32 = 2
+const LEFT: u32 = 4
+const RIGHT: u32 = 8
+const LAYERS: u32 = 4
+
+fn min(a: u32, b: u32) -> u32 {
+    if a < b { a } else { b }
+}
+
+/// `a - b`, or 0 when that would be negative.
+fn less(a: u32, b: u32) -> u32 {
+    if a > b { a - b } else { 0 }
+}
+
+fn has(anchor: u32, side: u32) -> bool {
+    anchor / side % 2 == 1
+}
+
+/// The size a layer surface gets: what it asked for, or the whole side it spans.
+fn size_for(sf: Surface) -> (u32, u32) {
+    let width = if sf.want_width == 0 { less(WIDTH, sf.margin_left + sf.margin_right) } else { sf.want_width }
+    let height = if sf.want_height == 0 { less(HEIGHT, sf.margin_top + sf.margin_bottom) } else { sf.want_height }
+    (width, height)
+}
+
+/// Positive values reserve space; negative ones arrive as huge unsigned numbers.
+fn reserves(exclusive: u32) -> bool {
+    exclusive > 0 && exclusive < 0x80000000
+}
+
+/// Top left corner, `reserved` being the height that bars took at the top.
+fn position(sf: Surface, reserved: u32) -> (u32, u32) {
+    let left = has(sf.anchor, LEFT)
+    let right = has(sf.anchor, RIGHT)
+    let x = if left && !right {
+        sf.margin_left
+    } else if right && !left {
+        less(WIDTH, sf.width + sf.margin_right)
+    } else {
+        less(WIDTH, sf.width) / 2
+    }
+    let base = if sf.exclusive == 0 { reserved } else { 0 }
+    let top = has(sf.anchor, TOP)
+    let bottom = has(sf.anchor, BOTTOM)
+    let y = if top {
+        base + sf.margin_top
+    } else if bottom {
+        less(HEIGHT, sf.height + sf.margin_bottom)
+    } else {
+        base + less(HEIGHT, base + sf.height) / 2
+    }
+    (x, y)
+}
+
+fn arrange(mut clients: Vec<Client>) {
+    let reserved: u32 = 0
+    for c in clients {
+        for sf in c.surfaces {
+            if sf.mapped && reserves(sf.exclusive) && sf.exclusive > reserved { reserved = sf.exclusive }
+        }
+    }
+    for c in mut clients {
+        for sf in mut c.surfaces {
+            let (x, y) = position(sf, reserved)
+            sf.x = x
+            sf.y = y
+        }
+    }
+}
+
+/// Paints everything, lower layers first.
+fn compose(clients: Vec<Client>, screen: u64) needs { std.Unsafe } {
+    for i in 0..(WIDTH * HEIGHT).to_u64() { write_word(screen, i, BACKGROUND) }
+    for layer in 0..LAYERS {
+        for c in clients {
+            for sf in c.surfaces {
+                if sf.mapped && sf.layer == layer { paint(sf, screen) }
+            }
+        }
+    }
+}
+
+fn paint(sf: Surface, screen: u64) needs { std.Unsafe } {
+    let width = min(sf.width, less(WIDTH, sf.x))
+    let height = min(sf.height, less(HEIGHT, sf.y))
+    for y in 0..height {
+        let row = ((sf.y + y) * WIDTH + sf.x).to_u64()
+        let from = (y * sf.width).to_u64()
+        for x in 0..width {
+            write_word(screen, row + x.to_u64(), sf.pixels[from + x.to_u64()])
+        }
+    }
+}
+
+test "the bar spans the top and pushes the rest down" {
+    let bar = Surface { id: 1, anchor: TOP + LEFT + RIGHT, want_height: 30, exclusive: 30, height: 30, width: 960, frames: [], pixels: [] }
+    assert size_for(bar).0 == 960
+    assert position(bar, 30).1 == 0
+    let note = Surface { id: 2, anchor: TOP + RIGHT, margin_top: 8, margin_right: 8, width: 360, height: 64, frames: [], pixels: [] }
+    assert position(note, 30).0 == 592
+    assert position(note, 30).1 == 38
+    let menu = Surface { id: 3, width: 520, height: 332, frames: [], pixels: [] }
+    assert position(menu, 30).0 == 220
+    assert position(menu, 30).1 == 119
+}

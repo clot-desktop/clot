@@ -96,6 +96,16 @@ session/          labwc config and login entry
 assets/           logo (assets/logo.py regenerates it) and screenshot
 ```
 
+## Compositor experiment
+
+`compositor/` is a Wayland compositor written only in Blood. It runs in a window of your
+current desktop and hosts Clot's own pieces, with mouse and keyboard. It cannot open
+ordinary application windows yet.
+
+```sh
+cd compositor && blood build wm.main -o wm && ./run.sh
+```
+
 ## Next
 
 Clot grows with Blood: every new release of the language is a chance to improve the desktop
