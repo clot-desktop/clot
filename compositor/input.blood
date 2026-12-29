@@ -6,6 +6,9 @@ namespace wm
 struct Target { client: u32, surface: u32 }
 
 struct Seat {
+    /// Size of the screen.
+    width: u32
+    height: u32
     x: u32 = 0
     y: u32 = 0
     serial: u32 = 0
@@ -240,8 +243,8 @@ fn input(mut clients: Vec<Client>, mut seat: Seat, mut fds: Vec<i32>, s: Scratch
             pointer_moved(mut clients, mut seat)
         } else if m.opcode == 1 {
             // Left our window: nothing is under the pointer.
-            seat.x = WIDTH * 256
-            seat.y = HEIGHT * 256
+            seat.x = seat.width * 256
+            seat.y = seat.height * 256
             pointer_moved(mut clients, mut seat)
         } else if m.opcode == 2 {
             seat.time = a[0]

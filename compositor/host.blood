@@ -31,6 +31,11 @@ fn take(mut ids: Ids) -> u32 {
 
 struct Host {
     fd: i32
+    width: u32
+    height: u32
+    /// What the host last asked for, 0 if it leaves the size to us.
+    wanted_width: u32 = 0
+    wanted_height: u32 = 0
     words: Vec<u32> = []
     fds: Vec<i32> = []
     out: std.bytes.Bytes
@@ -98,6 +103,11 @@ fn host_event(mut host: Host, m: Message) needs { std.sys.Stdio } {
     } else if m.object == ids.xdg_surface && m.opcode == 0 {
         message(mut host.out, ids.xdg_surface, 4, [m.args[0]])
         host.ready = true
+    } else if m.object == ids.toplevel && m.opcode == 0 {
+        if m.args[0] != 0 && m.args[1] != 0 {
+            host.wanted_width = clamp(m.args[0], 320, 3840)
+            host.wanted_height = clamp(m.args[1], 240, 2160)
+        }
     } else if m.object == ids.toplevel && m.opcode == 1 {
         host.closed = true
     } else if m.object == ids.buffers[0] && m.opcode == 0 {
@@ -119,13 +129,50 @@ fn host_event(mut host: Host, m: Message) needs { std.sys.Stdio } {
     }
 }
 
-/// Creates the shared framebuffer and asks the host for its globals.
-fn open_window(mut host: Host, socket: std.os.BorrowedFd, s: Scratch) -> bool needs { Sys, std.Unsafe, std.os.Libc, std.sys.Stdio } fails { std.os.Errno } {
-    let size = (WIDTH * HEIGHT * 4).to_u64() * 2
+fn clamp(n: u32, low: u32, high: u32) -> u32 {
+    if n < low { low } else if n > high { high } else { n }
+}
+
+/// Bytes in one frame.
+fn frame_size(host: Host) -> u64 {
+    host.width.to_u64() * host.height.to_u64() * 4
+}
+
+/// Creates the shared memory and the two buffers for the current size.
+fn make_buffers(mut host: Host, socket: std.os.BorrowedFd, s: Scratch) -> bool needs { Sys, std.Unsafe, std.os.Libc } fails { std.os.Errno } {
+    let size = frame_size(host) * 2
     let memory = Sys.memfd_create(c"clot-compositor", 1)
     if memory < 0 || Sys.ftruncate(memory, size.to_i64()) != 0 { return false }
     host.pixels = Sys.mmap(0, size, 3, 1, memory, 0)
     if host.pixels == FAILED { return false }
+    flush(mut host, socket)?
+    // wl_shm.create_pool(id, fd, size): the descriptor travels beside the message.
+    host.ids.pool = take(mut host.ids)
+    let pool: Vec<u32> = [host.ids.shm, 16 * 65536, host.ids.pool, size.to_u32()]
+    if !send_with_fd(host.fd, s, pool.view_of(), memory) { return false }
+    let _ = Sys.close(memory)
+    for i in 0..2 {
+        host.ids.buffers[i] = take(mut host.ids)
+        let offset = i.to_u32() * host.width * host.height * 4
+        message(mut host.out, host.ids.pool, 0, [host.ids.buffers[i], offset, host.width, host.height, host.width * 4, 1])
+    }
+    host.busy = [false, false]
+    flush(mut host, socket)?
+    !host.closed
+}
+
+/// Replaces the buffers with ones of the size the host asked for.
+fn resize_window(mut host: Host, socket: std.os.BorrowedFd, s: Scratch) needs { Sys, std.Unsafe, std.os.Libc } fails { std.os.Errno } {
+    for i in 0..2 { message(mut host.out, host.ids.buffers[i], 0, []) }
+    message(mut host.out, host.ids.pool, 1, [])
+    let _ = Sys.munmap(host.pixels, frame_size(host) * 2)
+    host.width = host.wanted_width
+    host.height = host.wanted_height
+    if !make_buffers(mut host, socket, s)? { host.closed = true }
+}
+
+/// Asks the host for its globals, then creates the window's buffers.
+fn open_window(mut host: Host, socket: std.os.BorrowedFd, s: Scratch) -> bool needs { Sys, std.Unsafe, std.os.Libc, std.sys.Stdio } fails { std.os.Errno } {
     message(mut host.out, 1, 1, [H_REGISTRY])
     message(mut host.out, 1, 0, [H_SYNC])
     flush(mut host, socket)?
@@ -142,19 +189,7 @@ fn open_window(mut host: Host, socket: std.os.BorrowedFd, s: Scratch) -> bool ne
         }
         continue()
     }
-    flush(mut host, socket)?
-    // wl_shm.create_pool(id, fd, size): the descriptor travels beside the message.
-    host.ids.pool = take(mut host.ids)
-    let pool: Vec<u32> = [host.ids.shm, 16 * 65536, host.ids.pool, size.to_u32()]
-    if !send_with_fd(host.fd, s, pool.view_of(), memory) { return false }
-    let _ = Sys.close(memory)
-    for i in 0..2 {
-        host.ids.buffers[i] = take(mut host.ids)
-        let offset = i.to_u32() * WIDTH * HEIGHT * 4
-        message(mut host.out, host.ids.pool, 0, [host.ids.buffers[i], offset, WIDTH, HEIGHT, WIDTH * 4, 1])
-    }
-    flush(mut host, socket)?
-    !host.closed
+    make_buffers(mut host, socket, s)?
 }
 
 /// Which buffer can be drawn into now, if any.
@@ -172,13 +207,13 @@ fn free_buffer(host: Host) -> Option<u32> {
 
 /// Where the pixels of buffer `i` start.
 fn buffer_pixels(host: Host, i: u32) -> u64 {
-    host.pixels + i.to_u64() * (WIDTH * HEIGHT * 4).to_u64()
+    host.pixels + i.to_u64() * frame_size(host)
 }
 
 /// Shows buffer `i` in the window.
 fn present(mut host: Host, i: u32) {
     message(mut host.out, host.ids.surface, 1, [host.ids.buffers[i.to_u64()], 0, 0])
-    message(mut host.out, host.ids.surface, 2, [0, 0, WIDTH, HEIGHT])
+    message(mut host.out, host.ids.surface, 2, [0, 0, host.width, host.height])
     message(mut host.out, host.ids.surface, 6, [])
     host.busy[i.to_u64()] = true
     host.shown = i

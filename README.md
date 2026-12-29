@@ -99,7 +99,7 @@ assets/           logo (assets/logo.py regenerates it) and screenshot
 ## Compositor experiment
 
 `compositor/` is a Wayland compositor written only in Blood. It runs in a window of your
-current desktop, hosts Clot's own pieces and tiles ordinary windows: the first one on the
+current desktop, can be resized, hosts Clot's own pieces and tiles ordinary windows: the first one on the
 left, the rest stacked on the right. Konsole works; menus and the clipboard do not yet.
 Windows get a title bar with their name, maximize and close. Click to focus, <kbd>Alt</kbd> + <kbd>J</kbd> for the next window, <kbd>Alt</kbd> + <kbd>Q</kbd>
 to close it.

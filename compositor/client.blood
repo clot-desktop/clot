@@ -249,7 +249,7 @@ fn request(mut c: Client, mut seat: Seat, s: Scratch, m: Message) needs { Sys, s
             } else if m.opcode == 3 {
                 sf.frames.push(a[0])
             } else if m.opcode == 6 {
-                commit(mut sf, mut c.out, c.buffers, c.pools)
+                commit(mut sf, mut c.out, c.buffers, c.pools, seat.width, seat.height)
             }
         }
     }
@@ -267,12 +267,12 @@ fn bound(mut c: Client, seat: Seat, kind: u32, id: u32) {
         message(mut c.out, id, 0, [0])
         message(mut c.out, id, 0, [1])
     } else if kind == OUTPUT {
-        output_events(mut c.out, id)
+        output_events(mut c.out, id, seat.width, seat.height)
     }
 }
 
 /// `wl_output`: geometry, current mode, scale and done.
-fn output_events(mut out: std.bytes.Bytes, id: u32) {
+fn output_events(mut out: std.bytes.Bytes, id: u32, width: u32, height: u32) {
     let make = "Clot"
     let model = "window"
     out.push_u32_le(id)
@@ -283,7 +283,7 @@ fn output_events(mut out: std.bytes.Bytes, id: u32) {
     push_string(mut out, make)
     push_string(mut out, model)
     out.push_u32_le(0)
-    message(mut out, id, 1, [3, WIDTH, HEIGHT, 60000])
+    message(mut out, id, 1, [3, width, height, 60000])
     message(mut out, id, 3, [1])
     message(mut out, id, 2, [])
 }
@@ -335,7 +335,7 @@ fn layer_request(mut sf: Surface, opcode: u32, a: [u32]) {
 }
 
 /// `wl_surface.commit`: takes the new pixels, then tells the client its size if it changed.
-fn commit(mut sf: Surface, mut out: std.bytes.Bytes, buffers: Map<u32, Buffer>, pools: Map<u32, Pool>) needs { std.Unsafe } {
+fn commit(mut sf: Surface, mut out: std.bytes.Bytes, buffers: Map<u32, Buffer>, pools: Map<u32, Pool>, screen_width: u32, screen_height: u32) needs { std.Unsafe } {
     if sf.has_attach {
         sf.has_attach = false
         if sf.attached == 0 {
@@ -357,7 +357,7 @@ fn commit(mut sf: Surface, mut out: std.bytes.Bytes, buffers: Map<u32, Buffer>, 
     // A window's first commit asks for its size, which `arrange` answers.
     sf.committed = true
     if sf.role != 0 {
-        let (width, height) = size_for(sf)
+        let (width, height) = size_for(sf, screen_width, screen_height)
         if width != sf.sent_width || height != sf.sent_height {
             message(mut out, sf.role, 0, [1, width, height])
             sf.sent_width = width
@@ -367,8 +367,9 @@ fn commit(mut sf: Surface, mut out: std.bytes.Bytes, buffers: Map<u32, Buffer>, 
 }
 
 fn copy_pixels(mut sf: Surface, source: u64, buffer: Buffer) needs { std.Unsafe } {
-    let width = min(buffer.width, WIDTH)
-    let height = min(buffer.height, HEIGHT)
+    // No window is bigger than the largest screen we accept.
+    let width = min(buffer.width, 3840)
+    let height = min(buffer.height, 2160)
     sf.pixels.clear()
     for y in 0..height {
         let from = source + buffer.offset.to_u64() + y.to_u64() * buffer.stride.to_u64()

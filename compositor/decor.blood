@@ -86,7 +86,7 @@ fn plain(c: u32) -> u32 {
 }
 
 /// Writes `text` with two pixel dots, stopping before `limit`.
-fn draw_text(screen: u64, x: u32, y: u32, limit: u32, text: str, color: u32) needs { std.Unsafe } {
+fn draw_text(screen: Screen, x: u32, y: u32, limit: u32, text: str, color: u32) needs { std.Unsafe } {
     let at = x
     for c in text.chars() {
         if at + 10 > limit { return }
@@ -106,7 +106,7 @@ fn draw_text(screen: u64, x: u32, y: u32, limit: u32, text: str, color: u32) nee
 }
 
 /// The title bar sits on top of the window's own area.
-fn draw_title(sf: Surface, focused: bool, screen: u64) needs { std.Unsafe } {
+fn draw_title(sf: Surface, focused: bool, screen: Screen) needs { std.Unsafe } {
     let top = less(sf.y, TITLE)
     fill(screen, Area { x: sf.x, y: top, width: sf.sent_width, height: TITLE }, BAR_COLOR)
     let color = if focused { TEXT } else { DIM_TEXT }

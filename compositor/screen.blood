@@ -51,21 +51,25 @@ const BORDER: u32 = 2
 const FOCUSED: u32 = 0xdc1f3a
 const UNFOCUSED: u32 = 0x262626
 
+/// Where a frame is being composed.
+@derive(Copy)
+struct Screen { pixels: u64, width: u32, height: u32 }
+
 /// A rectangle on the screen.
 @derive(Copy)
 struct Area { x: u32, y: u32, width: u32, height: u32 }
 
 /// Master and stack: one window fills the space; with more, the first keeps the left half
 /// and the rest share the right one. `top` is where the space below the bars begins.
-fn tile(index: u32, count: u32, top: u32) -> Area {
-    let full = less(HEIGHT, top)
+fn tile(index: u32, count: u32, top: u32, screen_width: u32, screen_height: u32) -> Area {
+    let full = less(screen_height, top)
     let area = if count < 2 {
-        Area { x: 0, y: top, width: WIDTH, height: full }
+        Area { x: 0, y: top, width: screen_width, height: full }
     } else if index == 0 {
-        Area { x: 0, y: top, width: WIDTH / 2, height: full }
+        Area { x: 0, y: top, width: screen_width / 2, height: full }
     } else {
         let each = full / (count - 1)
-        Area { x: WIDTH / 2, y: top + (index - 1) * each, width: WIDTH / 2, height: each }
+        Area { x: screen_width / 2, y: top + (index - 1) * each, width: screen_width / 2, height: each }
     }
     Area { x: area.x + GAP, y: area.y + GAP, width: less(area.width, GAP * 2), height: less(area.height, GAP * 2) }
 }
@@ -115,9 +119,9 @@ fn has(anchor: u32, side: u32) -> bool {
 }
 
 /// The size a layer surface gets: what it asked for, or the whole side it spans.
-fn size_for(sf: Surface) -> (u32, u32) {
-    let width = if sf.want_width == 0 { less(WIDTH, sf.margin_left + sf.margin_right) } else { sf.want_width }
-    let height = if sf.want_height == 0 { less(HEIGHT, sf.margin_top + sf.margin_bottom) } else { sf.want_height }
+fn size_for(sf: Surface, screen_width: u32, screen_height: u32) -> (u32, u32) {
+    let width = if sf.want_width == 0 { less(screen_width, sf.margin_left + sf.margin_right) } else { sf.want_width }
+    let height = if sf.want_height == 0 { less(screen_height, sf.margin_top + sf.margin_bottom) } else { sf.want_height }
     (width, height)
 }
 
@@ -127,15 +131,15 @@ fn reserves(exclusive: u32) -> bool {
 }
 
 /// Top left corner, `reserved` being the height that bars took at the top.
-fn position(sf: Surface, reserved: u32) -> (u32, u32) {
+fn position(sf: Surface, reserved: u32, screen_width: u32, screen_height: u32) -> (u32, u32) {
     let left = has(sf.anchor, LEFT)
     let right = has(sf.anchor, RIGHT)
     let x = if left && !right {
         sf.margin_left
     } else if right && !left {
-        less(WIDTH, sf.width + sf.margin_right)
+        less(screen_width, sf.width + sf.margin_right)
     } else {
-        less(WIDTH, sf.width) / 2
+        less(screen_width, sf.width) / 2
     }
     let base = if sf.exclusive == 0 { reserved } else { 0 }
     let top = has(sf.anchor, TOP)
@@ -143,15 +147,15 @@ fn position(sf: Surface, reserved: u32) -> (u32, u32) {
     let y = if top {
         base + sf.margin_top
     } else if bottom {
-        less(HEIGHT, sf.height + sf.margin_bottom)
+        less(screen_height, sf.height + sf.margin_bottom)
     } else {
-        base + less(HEIGHT, base + sf.height) / 2
+        base + less(screen_height, base + sf.height) / 2
     }
     (x, y)
 }
 
 /// Positions every surface and tells each window its size and whether it has the keyboard.
-fn arrange(mut clients: Vec<Client>, focused: Target, maximized: Target, mut next_order: u32) {
+fn arrange(mut clients: Vec<Client>, focused: Target, maximized: Target, width: u32, height: u32, mut next_order: u32) {
     for c in mut clients {
         for sf in mut c.surfaces {
             if sf.toplevel != 0 && sf.committed && sf.order == 0 {
@@ -167,7 +171,7 @@ fn arrange(mut clients: Vec<Client>, focused: Target, maximized: Target, mut nex
             if sf.toplevel != 0 && sf.order != 0 {
                 let big = maximized.client == c.id && maximized.surface == sf.id
                 sf.hidden = maximized.client != 0 && !big
-                let frame = if big { tile(0, 1, reserved) } else { tile(place_of(orders, sf.order), orders.len().to_u32(), reserved) }
+                let frame = if big { tile(0, 1, reserved, width, height) } else { tile(place_of(orders, sf.order), orders.len().to_u32(), reserved, width, height) }
                 let title: u32 = if sf.decorated { TITLE } else { 0 }
                 let area = Area { x: frame.x, y: frame.y + title, width: frame.width, height: less(frame.height, title) }
                 sf.x = area.x
@@ -180,7 +184,14 @@ fn arrange(mut clients: Vec<Client>, focused: Target, maximized: Target, mut nex
                     sf.focused_sent = active
                 }
             } else if sf.role != 0 {
-                let (x, y) = position(sf, reserved)
+                // The screen may have changed size since this surface was told its own.
+                let (w, h) = size_for(sf, width, height)
+                if sf.sent_width != 0 && (w != sf.sent_width || h != sf.sent_height) {
+                    message(mut c.out, sf.role, 0, [1, w, h])
+                    sf.sent_width = w
+                    sf.sent_height = h
+                }
+                let (x, y) = position(sf, reserved, width, height)
                 sf.x = x
                 sf.y = y
             }
@@ -200,8 +211,8 @@ fn configure_window(mut out: std.bytes.Bytes, toplevel: u32, xdg: u32, area: Are
 }
 
 /// Paints everything: wallpaper, windows, then bars and menus.
-fn compose(clients: Vec<Client>, focused: Target, screen: u64) needs { std.Unsafe } {
-    fill(screen, Area { x: 0, y: 0, width: WIDTH, height: HEIGHT }, BACKGROUND)
+fn compose(clients: Vec<Client>, focused: Target, screen: Screen) needs { std.Unsafe } {
+    fill(screen, Area { x: 0, y: 0, width: screen.width, height: screen.height }, BACKGROUND)
     paint_layer(clients, 0, screen)
     for c in clients {
         for sf in c.surfaces {
@@ -211,7 +222,7 @@ fn compose(clients: Vec<Client>, focused: Target, screen: u64) needs { std.Unsaf
     for layer in 1..LAYERS { paint_layer(clients, layer, screen) }
 }
 
-fn paint_layer(clients: Vec<Client>, layer: u32, screen: u64) needs { std.Unsafe } {
+fn paint_layer(clients: Vec<Client>, layer: u32, screen: Screen) needs { std.Unsafe } {
     for c in clients {
         for sf in c.surfaces {
             if sf.mapped && sf.role != 0 && sf.layer == layer {
@@ -221,7 +232,7 @@ fn paint_layer(clients: Vec<Client>, layer: u32, screen: u64) needs { std.Unsafe
     }
 }
 
-fn paint_window(sf: Surface, focused: bool, screen: u64) needs { std.Unsafe } {
+fn paint_window(sf: Surface, focused: bool, screen: Screen) needs { std.Unsafe } {
     let area = Area { x: sf.x, y: sf.y, width: sf.sent_width, height: sf.sent_height }
     let title: u32 = if sf.decorated { TITLE } else { 0 }
     let frame = Area { x: less(area.x, BORDER), y: less(area.y, title + BORDER), width: area.width + BORDER * 2, height: area.height + title + BORDER * 2 }
@@ -231,42 +242,42 @@ fn paint_window(sf: Surface, focused: bool, screen: u64) needs { std.Unsafe } {
     if sf.decorated { draw_title(sf, focused, screen) }
 }
 
-fn fill(screen: u64, area: Area, color: u32) needs { std.Unsafe } {
-    for y in area.y..min(area.y + area.height, HEIGHT) {
-        let row = (y * WIDTH).to_u64()
-        for x in area.x..min(area.x + area.width, WIDTH) { write_word(screen, row + x.to_u64(), color) }
+fn fill(screen: Screen, area: Area, color: u32) needs { std.Unsafe } {
+    for y in area.y..min(area.y + area.height, screen.height) {
+        let row = (y * screen.width).to_u64()
+        for x in area.x..min(area.x + area.width, screen.width) { write_word(screen.pixels, row + x.to_u64(), color) }
     }
 }
 
 /// Copies a surface into `area`, starting at (`from_x`, `from_y`) inside it.
-fn paint(sf: Surface, area: Area, from_x: u32, from_y: u32, screen: u64) needs { std.Unsafe } {
-    let width = min(min(area.width, less(sf.width, from_x)), less(WIDTH, area.x))
-    let height = min(min(area.height, less(sf.height, from_y)), less(HEIGHT, area.y))
+fn paint(sf: Surface, area: Area, from_x: u32, from_y: u32, screen: Screen) needs { std.Unsafe } {
+    let width = min(min(area.width, less(sf.width, from_x)), less(screen.width, area.x))
+    let height = min(min(area.height, less(sf.height, from_y)), less(screen.height, area.y))
     for y in 0..height {
-        let row = ((area.y + y) * WIDTH + area.x).to_u64()
+        let row = ((area.y + y) * screen.width + area.x).to_u64()
         let from = ((from_y + y) * sf.width + from_x).to_u64()
         for x in 0..width {
-            write_word(screen, row + x.to_u64(), sf.pixels[from + x.to_u64()])
+            write_word(screen.pixels, row + x.to_u64(), sf.pixels[from + x.to_u64()])
         }
     }
 }
 
 test "one window fills the space and more share it" {
-    assert tile(0, 1, 30).width == WIDTH - GAP * 2
-    assert tile(0, 1, 30).y == 30 + GAP
-    assert tile(0, 2, 30).width == WIDTH / 2 - GAP * 2
-    assert tile(1, 2, 30).x == WIDTH / 2 + GAP
-    assert tile(2, 3, 30).y == 30 + (HEIGHT - 30) / 2 + GAP
+    assert tile(0, 1, 30, 960, 540).width == 960 - GAP * 2
+    assert tile(0, 1, 30, 960, 540).y == 30 + GAP
+    assert tile(0, 2, 30, 960, 540).width == 960 / 2 - GAP * 2
+    assert tile(1, 2, 30, 960, 540).x == 960 / 2 + GAP
+    assert tile(2, 3, 30, 960, 540).y == 30 + (540 - 30) / 2 + GAP
 }
 
 test "the bar spans the top and pushes the rest down" {
     let bar = Surface { id: 1, anchor: TOP + LEFT + RIGHT, want_height: 30, exclusive: 30, height: 30, width: 960, frames: [], pixels: [] }
-    assert size_for(bar).0 == 960
-    assert position(bar, 30).1 == 0
+    assert size_for(bar, 960, 540).0 == 960
+    assert position(bar, 30, 960, 540).1 == 0
     let note = Surface { id: 2, anchor: TOP + RIGHT, margin_top: 8, margin_right: 8, width: 360, height: 64, frames: [], pixels: [] }
-    assert position(note, 30).0 == 592
-    assert position(note, 30).1 == 38
+    assert position(note, 30, 960, 540).0 == 592
+    assert position(note, 30, 960, 540).1 == 38
     let menu = Surface { id: 3, width: 520, height: 332, frames: [], pixels: [] }
-    assert position(menu, 30).0 == 220
-    assert position(menu, 30).1 == 119
+    assert position(menu, 30, 960, 540).0 == 220
+    assert position(menu, 30, 960, 540).1 == 119
 }
