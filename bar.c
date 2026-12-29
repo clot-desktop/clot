@@ -1,4 +1,4 @@
-/* Wayland + cairo para la barra. Lo que se ve y lo que hacen los clics se decide en main.blood. */
+/* Wayland + cairo plumbing. What is drawn and what input does is decided in the .blood files. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <poll.h>
@@ -15,7 +15,7 @@
 #include <pango/pangocairo.h>
 #include <xkbcommon/xkbcommon.h>
 #include <wayland-client.h>
-/* El XML usa "namespace" como nombre de argumento; en C no molesta. */
+/* The XML names an argument "namespace", which is fine in C. */
 #include "layer-shell.h"
 
 enum { EVENT_CLOSED, EVENT_DRAW, EVENT_CLICK, EVENT_KEY };
@@ -30,7 +30,7 @@ static struct {
     struct zwlr_layer_shell_v1 *layer_shell;
     struct wl_surface *surface;
     struct zwlr_layer_surface_v1 *layer;
-    cairo_t *cr; /* valido solo durante draw */
+    cairo_t *cr; /* only valid while drawing */
     uint32_t width, height;
     int32_t scale;
     double pointer_x, pointer_y;
@@ -39,15 +39,15 @@ static struct {
     struct xkb_keymap *keymap;
     struct xkb_state *xkb_state;
     uint32_t click_y;
-    /* teclas pendientes: keysym y codigo unicode */
+    /* pending keys: keysym and unicode code point */
     uint32_t keys[64][2];
     unsigned key_head, key_tail;
     int running, dirty, configured;
-    uint32_t mode; /* 0 barra, 1 ventana centrada, 2 fondo */
+    uint32_t mode; /* 0 bar, 1 centered window, 2 wallpaper */
     int clicked;
     uint32_t click_x;
     time_t drawn;
-    /* cuadro en curso, entre bar_next() == EVENT_DRAW y bar_commit() */
+    /* current frame, between bar_next() == EVENT_DRAW and bar_commit() */
     cairo_surface_t *image;
     void *pixels;
     size_t size;
@@ -65,7 +65,7 @@ void bar_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t rgb) {
     cairo_fill(bar.cr);
 }
 
-/* Dibuja texto centrado en vertical (si paint) y devuelve su ancho. */
+/* Draws vertically centered text (if paint) and returns its width. */
 static uint32_t layout_text(uint32_t x, uint32_t y, const uint8_t *s, size_t n, uint32_t rgb, int paint) {
     if (!bar.cr) return 0;
     PangoLayout *layout = pango_cairo_create_layout(bar.cr);
@@ -87,7 +87,7 @@ static uint32_t layout_text(uint32_t x, uint32_t y, const uint8_t *s, size_t n, 
 uint32_t bar_text(uint32_t x, uint32_t y, const uint8_t *s, size_t n, uint32_t rgb) { return layout_text(x, y, s, n, rgb, 1); }
 uint32_t bar_text_width(const uint8_t *s, size_t n) { return layout_text(0, 0, s, n, 0, 0); }
 
-/* Lanza un comando sin dejar zombies. */
+/* Runs a command without leaving zombies. */
 void bar_spawn(const uint8_t *s, size_t n) {
     char *cmd = strndup((const char *)s, n);
     if (!cmd) return;
@@ -120,7 +120,7 @@ static int begin_frame(void) {
     return 1;
 }
 
-/* Vuelve a ejecutar este mismo programa con un argumento. */
+/* Runs this same program again with an argument. */
 void bar_spawn_self(const uint8_t *s, size_t n) {
     char exe[4096], cmd[4400];
     ssize_t len = readlink("/proc/self/exe", exe, sizeof exe - 1);
@@ -132,13 +132,13 @@ void bar_spawn_self(const uint8_t *s, size_t n) {
 
 void bar_close(void) { bar.running = 0; }
 
-/* Manda al compositor lo que se dibujo desde el ultimo EVENT_DRAW. */
+/* Sends what was drawn since the last EVENT_DRAW to the compositor. */
 void bar_commit(void) {
     if (!bar.cr) return;
     int w = bar.width * bar.scale, h = bar.height * bar.scale;
     cairo_destroy(bar.cr);
     bar.cr = NULL;
-    const char *snapshot = getenv("BAR_SNAPSHOT"); /* para probar sin mirar la pantalla */
+    const char *snapshot = getenv("BAR_SNAPSHOT"); /* to check the output without looking at the screen */
     if (snapshot) cairo_surface_write_to_png(bar.image, snapshot);
     cairo_surface_destroy(bar.image);
 
@@ -154,7 +154,7 @@ void bar_commit(void) {
     wl_surface_commit(bar.surface);
 }
 
-/* --- eventos --- */
+/* --- events --- */
 static void pointer_enter(void *d, struct wl_pointer *p, uint32_t serial, struct wl_surface *s, wl_fixed_t x, wl_fixed_t y) { bar.pointer_x = wl_fixed_to_double(x); bar.pointer_y = wl_fixed_to_double(y); }
 static void pointer_leave(void *d, struct wl_pointer *p, uint32_t serial, struct wl_surface *s) {}
 static void pointer_motion(void *d, struct wl_pointer *p, uint32_t time, wl_fixed_t x, wl_fixed_t y) { bar.pointer_x = wl_fixed_to_double(x); bar.pointer_y = wl_fixed_to_double(y); }
@@ -166,7 +166,7 @@ static void pointer_button(void *d, struct wl_pointer *p, uint32_t serial, uint3
     }
 }
 static void pointer_axis(void *d, struct wl_pointer *p, uint32_t time, uint32_t axis, wl_fixed_t value) {}
-/* El seat se enlaza en version 1: no llegan los eventos posteriores. */
+/* The seat is bound at version 1, so later events never arrive. */
 static const struct wl_pointer_listener pointer_listener = {
     .enter = pointer_enter, .leave = pointer_leave, .motion = pointer_motion,
     .button = pointer_button, .axis = pointer_axis,
@@ -243,19 +243,19 @@ static void registry_global(void *d, struct wl_registry *r, uint32_t name, const
 static void registry_remove(void *d, struct wl_registry *r, uint32_t name) {}
 static const struct wl_registry_listener registry_listener = { registry_global, registry_remove };
 
-/* Crea la superficie. mode: 0 la barra de arriba, 1 una ventana centrada que se queda
- * con el teclado, 2 el fondo de pantalla. Devuelve 0 si salio bien. */
+/* Creates the surface. mode: 0 the top bar, 1 a centered window that grabs the keyboard,
+ * 2 the wallpaper. Returns 0 on success. */
 int32_t bar_open(uint32_t mode, uint32_t width, uint32_t height) {
     bar.mode = mode;
     bar.width = width;
     bar.height = height;
     bar.display = wl_display_connect(NULL);
-    if (!bar.display) { fprintf(stderr, "no hay sesion Wayland\n"); return 1; }
+    if (!bar.display) { fprintf(stderr, "no Wayland session\n"); return 1; }
     struct wl_registry *registry = wl_display_get_registry(bar.display);
     wl_registry_add_listener(registry, &registry_listener, NULL);
     wl_display_roundtrip(bar.display);
     if (!bar.compositor || !bar.shm || !bar.layer_shell) {
-        fprintf(stderr, "el compositor no soporta wlr-layer-shell\n");
+        fprintf(stderr, "the compositor does not support wlr-layer-shell\n");
         wl_display_disconnect(bar.display);
         return 2;
     }
@@ -286,8 +286,8 @@ int32_t bar_open(uint32_t mode, uint32_t width, uint32_t height) {
     return 0;
 }
 
-/* Bloquea hasta que haya algo que hacer. (value, extra) es: (ancho, segundos del dia)
- * al dibujar (el fondo recibe el alto), (x, y) en un clic, (keysym, unicode) en una tecla. */
+/* Blocks until there is something to do. (value, extra) is: (width, seconds of the day)
+ * to draw (the wallpaper gets the height), (x, y) on a click, (keysym, unicode) on a key. */
 uint32_t bar_next(uint32_t *value, uint32_t *extra) {
     while (bar.running) {
         if (bar.clicked) {

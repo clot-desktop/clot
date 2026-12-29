@@ -1,33 +1,86 @@
-# Clot
+<p align="center">
+  <img src="assets/logo.svg" alt="clot" width="560">
+</p>
 
-Un escritorio Wayland en Blood, todavia en pañales. Usa `labwc` como compositor.
+<p align="center">
+  <b>A Wayland desktop written in <a href="https://github.com/anomalyco/blood">Blood</a>.</b><br>
+  Near black, blood red, everything made of dots.
+</p>
 
-- `main.blood`: barra y arranque. `launcher.blood`: lanzador. `fondo.blood`: fondo.
-- `bar.c`: Wayland, cairo/pango y teclado.
-- `sesion/`: configuracion de labwc y la entrada para la pantalla de login.
+<p align="center">
+  <img src="assets/desktop.png" alt="The Clot bar, launcher and wallpaper" width="900">
+</p>
+<p align="center"><sub>Composited from frames Clot rendered in a virtual compositor, with a sample app list.</sub></p>
 
-## Compilar
+> **Early days.** Clot is an experiment on a pre-alpha language. The bar runs on KWin;
+> the standalone `labwc` session has not been tested yet.
 
-    export PATH="$HOME/.blood/bin:$PATH"
-    blood test
-    blood build clot.main -o clot
+## What's in it
 
-## Probar dentro de otra sesion
-
-`./clot`, `./clot launcher`, `./clot fondo`.
-
-## Instalar la sesion (como root)
-
-    ./instalar.sh          # instala labwc y Clot
-    ./instalar.sh quitar
-
-## Atajos en la sesion Clot
-
-| Atajo | Accion |
+| Piece | What it does |
 |---|---|
-| Super+Espacio | lanzador |
-| Super+Enter | terminal |
-| Super+Q | cerrar ventana |
-| Super+Shift+E | salir de la sesion |
+| **Bar** | Launcher, terminal and file manager buttons, plus a clock |
+| **Launcher** | Lists your `.desktop` apps, filters as you type, arrows and Enter |
+| **Wallpaper** | A clot, drawn dot by dot in Blood |
+| **Session** | `labwc` as the compositor, themed to match |
 
-Las rutas de `c_flags` en `package.blood` salieron de `pkg-config` en esta maquina.
+No toolkit: Wayland (`wlr-layer-shell`), cairo and pango through a small C file, everything
+else in Blood.
+
+## Build
+
+You need [Blood](https://github.com/anomalyco/blood) 0.0.26, Clang, `wayland-client`,
+`pangocairo`, `xkbcommon`, plus `konsole` and `dolphin` for the default buttons.
+
+```sh
+blood test
+blood build clot.main -o clot
+```
+
+The `c_flags` in `package.blood` came from `pkg-config` on Arch Linux. On another distro,
+replace them with the output of `pkg-config --cflags wayland-client pangocairo xkbcommon`.
+
+## Try it
+
+Inside a compositor that supports layer shell (KWin, labwc, Sway, Hyprland):
+
+```sh
+./clot              # the bar
+./clot launcher     # the launcher
+./clot wallpaper    # the wallpaper
+```
+
+## Install the session
+
+```sh
+sudo ./install.sh          # then pick "Clot" on the login screen
+sudo ./install.sh remove
+```
+
+The session uses a Spanish keyboard layout. Change it in `session/environment`.
+
+| Keys | Action |
+|---|---|
+| <kbd>Super</kbd> + <kbd>Space</kbd> | launcher |
+| <kbd>Super</kbd> + <kbd>Enter</kbd> | terminal |
+| <kbd>Super</kbd> + <kbd>Q</kbd> | close window |
+| <kbd>Super</kbd> + <kbd>Shift</kbd> + <kbd>E</kbd> | log out |
+
+## Layout
+
+```
+main.blood        bar, the mark and the entry point
+launcher.blood    app launcher
+wallpaper.blood   wallpaper
+bar.c             Wayland, drawing and input
+session/          labwc config and login entry
+assets/           logo (assets/logo.py regenerates it) and screenshot
+```
+
+## Next
+
+- [ ] Notifications
+- [ ] Power menu
+- [ ] Volume, network and battery in the bar
+- [ ] Config file
+- [ ] Our own compositor, much later

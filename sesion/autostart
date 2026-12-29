@@ -1,3 +1,0 @@
-# labwc lo ejecuta al iniciar la sesion.
-/usr/local/bin/clot fondo >/dev/null 2>&1 &
-/usr/local/bin/clot >/dev/null 2>&1 &

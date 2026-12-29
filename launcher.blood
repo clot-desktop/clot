@@ -1,4 +1,4 @@
-/// Lanzador: lee los `.desktop`, filtra mientras escribis y abre la elegida.
+/// Launcher: reads the `.desktop` files, filters as you type and opens your pick.
 namespace clot
 
 const WIDTH: u32 = 520
@@ -13,7 +13,7 @@ const KEY_DOWN: u32 = 0xff54
 
 pub struct App { name: str, exec: str }
 
-/// Minusculas ASCII, para buscar sin importar mayusculas.
+/// ASCII lowercase, for case-insensitive search.
 fn lower(s: str) -> str {
     let out = std.bytes.Bytes.new()
     for b in std.bytes.of_str(s) {
@@ -22,7 +22,7 @@ fn lower(s: str) -> str {
     out.to_str() catch { std.Malformed { .. } => "" }
 }
 
-/// Saca los codigos de campo (`%f`, `%U`...) de una linea `Exec=`.
+/// Strips the field codes (`%f`, `%U`...) from an `Exec=` line.
 fn clean_exec(exec: str) -> str {
     let out = ""
     for part in exec.split(" ") {
@@ -34,10 +34,9 @@ fn clean_exec(exec: str) -> str {
     out
 }
 
-/// La aplicacion que describe un `.desktop`, o `.None` si no va en el menu.
+/// The app a `.desktop` file describes, or `.None` if it is not listed.
 fn parse_entry(text: str) -> Option<App> {
     let name = ""
-    let local = ""
     let exec = ""
     let inside = false
     let terminal = false
@@ -46,19 +45,17 @@ fn parse_entry(text: str) -> Option<App> {
             inside = line == "[Desktop Entry]"
         } else if inside {
             if line.starts_with("Name=") { name = line[5..line.len()].clone() }
-            if line.starts_with("Name[es]=") { local = line[9..line.len()].clone() }
             if line.starts_with("Exec=") { exec = clean_exec(line[5..line.len()].clone()) }
             if line == "NoDisplay=true" || line == "Hidden=true" { return .None }
             if line == "Terminal=true" { terminal = true }
         }
     }
-    if !local.is_empty() { name = local }
     if name.is_empty() || exec.is_empty() { return .None }
     if terminal { exec = "konsole -e $exec" }
     .Some(App { name: name, exec: exec })
 }
 
-/// Agrega las aplicaciones de `dir`. Lo que no se puede leer se saltea.
+/// Adds the apps in `dir`. Whatever cannot be read is skipped.
 fn load_dir(dir: str, mut apps: Vec<App>) needs { std.sys.Fs } {
     try {
         for entry in std.sys.Fs.list(dir)? {
@@ -86,7 +83,7 @@ fn load_apps() -> Vec<App> needs { std.sys.Fs, std.sys.Env } {
     apps
 }
 
-/// Indices de las aplicaciones cuyo nombre contiene `query`.
+/// Indexes of the apps whose name contains `query`.
 fn matches(apps: Vec<App>, query: str) -> Vec<u64> {
     let wanted = lower(query)
     let found: Vec<u64> = []
@@ -96,7 +93,7 @@ fn matches(apps: Vec<App>, query: str) -> Vec<u64> {
     found
 }
 
-/// Agrega el caracter `code` (hasta U+07FF: alcanza para acentos y la enie).
+/// Appends the character `code` (up to U+07FF, enough for accented Latin letters).
 fn type_char(query: str, code: u32) -> str {
     let out = std.bytes.Bytes.new()
     out.push_str(query)
@@ -114,7 +111,7 @@ fn erase(query: str) -> str {
     query[0..query.floor_char_boundary(query.len() - 1)].clone()
 }
 
-/// Primera fila visible para que la elegida no quede fuera de la lista.
+/// First visible row, so that the selection stays on screen.
 fn first_row(selected: u64) -> u64 {
     if selected < ROWS { 0 } else { selected - ROWS + 1 }
 }
@@ -129,7 +126,7 @@ fn draw_launcher(apps: Vec<App>, found: Vec<u64>, query: str, selected: u64) nee
     let typed = Bar.text(start, 0, std.bytes.of_str(query), FOREGROUND)
     Bar.rect(start + typed + 1, 7, 8, HEIGHT - 14, RED)
     if query.is_empty() {
-        let _ = Bar.text(start + 16, 0, std.bytes.of_str("buscar"), DIM)
+        let _ = Bar.text(start + 16, 0, std.bytes.of_str("search"), DIM)
     }
     let first = first_row(selected)
     for row in 0..ROWS {
@@ -146,7 +143,7 @@ fn draw_launcher(apps: Vec<App>, found: Vec<u64>, query: str, selected: u64) nee
         }
     }
     if found.is_empty() {
-        let _ = Bar.text(start, HEIGHT + 1, std.bytes.of_str("sin resultados"), DIM)
+        let _ = Bar.text(start, HEIGHT + 1, std.bytes.of_str("no results"), DIM)
     }
     Bar.commit()
 }
@@ -194,17 +191,17 @@ fn run_launcher() -> u8 needs { Bar, std.sys.Fs, std.sys.Env } {
     0
 }
 
-test "lee un .desktop y descarta los ocultos" {
-    let .Some(app) = parse_entry("[Desktop Entry]\nName=Files\nName[es]=Archivos\nExec=dolphin %u\n") else {
+test "parses a .desktop file and skips hidden ones" {
+    let .Some(app) = parse_entry("[Desktop Entry]\nName=Files\nExec=dolphin %u\n") else {
         assert false
         return
     }
-    assert app.name == "Archivos"
+    assert app.name == "Files"
     assert app.exec == "dolphin"
     assert parse_entry("[Desktop Entry]\nName=X\nExec=x\nNoDisplay=true\n").is_none()
 }
 
-test "buscar, escribir y borrar" {
+test "search, type and erase" {
     let apps: Vec<App> = [App { name: "Konsole", exec: "konsole" }, App { name: "Dolphin", exec: "dolphin" }]
     assert matches(apps, "KON").len() == 1
     assert matches(apps, "").len() == 2
