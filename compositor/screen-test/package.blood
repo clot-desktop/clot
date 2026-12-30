@@ -1,0 +1,5 @@
+Package {
+    name: "screen"
+    entry: "screen.main"
+    ffi: Ffi { symbols: ["open", "ioctl", "malloc", "mmap", "munmap", "close", "sleep"] }
+}

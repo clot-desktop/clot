@@ -114,6 +114,14 @@ which produces an `EVENT_TICK`.
 - A buffer to hand to C is a `Vec<u8>`: `let v: Vec<u8> = []` and `push` in a loop.
   `[0u8; 16]` is an array and does not convert.
 
+- GTK4 crashes with `VK_ERROR_SURFACE_LOST_KHR` without `linux-dmabuf`: run it with
+  `GSK_RENDERER=cairo GDK_DISABLE=vulkan,gl`.
+- A window has its `order` before it draws; focus must look at mapped windows only.
+- Ids the server creates (task handles, data offers) start at `0xff000000`, count up and get
+  no `delete_id`.
+- Testing menus: `WM_CLICK` on an app's menu button. Testing the clipboard: two small GTK4
+  apps in Python, one `set`s and one `read_text_async`s.
+
 ## Testing the dock
 
 It needs a compositor that lists windows, which KWin does not. Run a headless labwc:

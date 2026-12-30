@@ -1,0 +1,140 @@
+/// The list of open windows for task bars (`zwlr_foreign_toplevel_manager_v1`), and what
+/// they ask us to do with them.
+namespace wm
+
+// What a client asked for that concerns other clients; `value` says on what.
+const MINIMIZE: u32 = 1
+const RESTORE: u32 = 2
+const ACTIVATE: u32 = 3
+const SHUT: u32 = 4
+const SELECT: u32 = 5
+
+@derive(Copy)
+struct Action { kind: u32, value: u32 }
+
+/// A window as one client was last told about it.
+struct Task { handle: u32, order: u32, title: str, app_id: str, state: u32 }
+
+/// Requests on a window's handle.
+fn task_request(mut c: Client, object: u32, opcode: u32) {
+    let order: u32 = 0
+    for i in 0..c.tasks.len() {
+        if c.tasks[i].handle == object { order = c.tasks[i].order }
+    }
+    if opcode == 7 {
+        // A handle's id is ours, so there is no delete_id for it.
+        let _ = c.kinds.remove(object)
+    } else if opcode == 2 {
+        c.actions.push(Action { kind: MINIMIZE, value: order })
+    } else if opcode == 3 {
+        c.actions.push(Action { kind: RESTORE, value: order })
+    } else if opcode == 4 {
+        c.actions.push(Action { kind: ACTIVATE, value: order })
+    } else if opcode == 5 {
+        c.actions.push(Action { kind: SHUT, value: order })
+    }
+}
+
+fn string_message(mut out: std.bytes.Bytes, object: u32, opcode: u32, text: str) {
+    out.push_u32_le(object)
+    out.push_u32_le((8 + 4 + padded(text)) * 65536 + opcode)
+    push_string(mut out, text)
+}
+
+/// The states array: minimized is 1 and activated is 2.
+fn state_message(mut out: std.bytes.Bytes, handle: u32, state: u32) {
+    if state == 1 {
+        message(mut out, handle, 4, [4, 1])
+    } else if state == 2 {
+        message(mut out, handle, 4, [4, 2])
+    } else {
+        message(mut out, handle, 4, [0])
+    }
+}
+
+/// An id for an object that we create in a client.
+fn server_id(mut c: Client) -> u32 {
+    let id = c.next_server_id
+    c.next_server_id += 1
+    id
+}
+
+/// Every window there is, with its current state.
+fn list_windows(clients: Vec<Client>, focused: Target) -> Vec<Task> {
+    let found: Vec<Task> = []
+    for c in clients {
+        for sf in c.surfaces {
+            if sf.toplevel == 0 || sf.order == 0 || !sf.mapped { continue }
+            let state: u32 = if sf.minimized { 1 } else if focused.client == c.id && focused.surface == sf.id { 2 } else { 0 }
+            found.push(Task { handle: 0, order: sf.order, title: sf.title.clone(), app_id: sf.app_id.clone(), state: state })
+        }
+    }
+    found
+}
+
+/// Tells one task bar what changed since the last time.
+fn update_tasks(mut c: Client, open: Vec<Task>) {
+    let kept: Vec<Task> = []
+    for task in move std.mem.take(mut c.tasks) {
+        let there = false
+        for i in 0..open.len() {
+            if open[i].order == task.order { there = true }
+        }
+        if there {
+            kept.push(move task)
+        } else {
+            message(mut c.out, task.handle, 6, [])
+        }
+    }
+    c.tasks = kept
+    for i in 0..open.len() {
+        let at = c.tasks.len()
+        for j in 0..c.tasks.len() {
+            if c.tasks[j].order == open[i].order { at = j }
+        }
+        if at == c.tasks.len() {
+            let handle = server_id(mut c)
+            c.kinds.insert(handle, TASK)
+            message(mut c.out, c.manager, 0, [handle])
+            string_message(mut c.out, handle, 0, open[i].title)
+            string_message(mut c.out, handle, 1, open[i].app_id)
+            state_message(mut c.out, handle, open[i].state)
+            message(mut c.out, handle, 5, [])
+            c.tasks.push(Task { handle: handle, order: open[i].order, title: open[i].title.clone(), app_id: open[i].app_id.clone(), state: open[i].state })
+        } else if c.tasks[at].title != open[i].title || c.tasks[at].app_id != open[i].app_id || c.tasks[at].state != open[i].state {
+            let handle = c.tasks[at].handle
+            string_message(mut c.out, handle, 0, open[i].title)
+            string_message(mut c.out, handle, 1, open[i].app_id)
+            state_message(mut c.out, handle, open[i].state)
+            message(mut c.out, handle, 5, [])
+            c.tasks[at] = Task { handle: handle, order: open[i].order, title: open[i].title.clone(), app_id: open[i].app_id.clone(), state: open[i].state }
+        }
+    }
+}
+
+fn sync_tasks(mut clients: Vec<Client>, focused: Target) {
+    let open = list_windows(clients, focused)
+    for c in mut clients {
+        if c.manager != 0 { update_tasks(mut c, open) }
+    }
+}
+
+/// Minimizes, brings back, focuses or closes the window with that `order`.
+fn window_action(mut clients: Vec<Client>, mut seat: Seat, action: Action) {
+    for c in mut clients {
+        let surface: u32 = 0
+        for sf in mut c.surfaces {
+            if sf.toplevel == 0 || sf.order != action.value { continue }
+            surface = sf.id
+            if action.kind == MINIMIZE { sf.minimized = true }
+            if action.kind == RESTORE || action.kind == ACTIVATE { sf.minimized = false }
+        }
+        if surface == 0 { continue }
+        if action.kind == ACTIVATE {
+            seat.window = Target { client: c.id, surface: surface }
+            // Another window can not stay maximized over the one asked for.
+            if seat.maximized != seat.window { seat.maximized = Target { client: 0, surface: 0 } }
+        }
+        if action.kind == SHUT { close_window(mut c, surface) }
+    }
+}

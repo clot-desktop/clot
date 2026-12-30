@@ -17,6 +17,15 @@ struct Surface {
     /// Covered by a maximized window.
     hidden: bool = false
     title: str = ""
+    app_id: str = ""
+    minimized: bool = false
+    /// Menus: the popup object, its place among them and what it hangs from.
+    popup: u32 = 0
+    popup_order: u32 = 0
+    parent: u32 = 0
+    popup_x: u32 = 0
+    popup_y: u32 = 0
+    grabbed: bool = false
     layer: u32 = 0
     anchor: u32 = 0
     want_width: u32 = 0
@@ -74,12 +83,13 @@ fn tile(index: u32, count: u32, top: u32, screen_width: u32, screen_height: u32)
     Area { x: area.x + GAP, y: area.y + GAP, width: less(area.width, GAP * 2), height: less(area.height, GAP * 2) }
 }
 
-/// The height that bars take at the top.
-fn reserved_top(clients: Vec<Client>) -> u32 {
+/// The height that bars take at the top, or at the bottom.
+fn reserved_height(clients: Vec<Client>, at_bottom: bool) -> u32 {
     let reserved: u32 = 0
     for c in clients {
         for sf in c.surfaces {
-            if sf.mapped && sf.role != 0 && reserves(sf.exclusive) && sf.exclusive > reserved { reserved = sf.exclusive }
+            let below = has(sf.anchor, BOTTOM) && !has(sf.anchor, TOP)
+            if sf.mapped && sf.role != 0 && below == at_bottom && reserves(sf.exclusive) && sf.exclusive > reserved { reserved = sf.exclusive }
         }
     }
     reserved
@@ -90,7 +100,7 @@ fn window_orders(clients: Vec<Client>) -> Vec<u32> {
     let orders: Vec<u32> = []
     for c in clients {
         for sf in c.surfaces {
-            if sf.toplevel != 0 && sf.order != 0 { orders.push(sf.order) }
+            if sf.toplevel != 0 && sf.order != 0 && !sf.minimized { orders.push(sf.order) }
         }
     }
     orders.sort()
@@ -164,14 +174,16 @@ fn arrange(mut clients: Vec<Client>, focused: Target, maximized: Target, width: 
             }
         }
     }
-    let reserved = reserved_top(clients)
+    let reserved = reserved_height(clients, false)
+    // Windows end where a bar at the bottom begins.
+    let usable = less(height, reserved_height(clients, true))
     let orders = window_orders(clients)
     for c in mut clients {
         for sf in mut c.surfaces {
-            if sf.toplevel != 0 && sf.order != 0 {
+            if sf.toplevel != 0 && sf.order != 0 && !sf.minimized {
                 let big = maximized.client == c.id && maximized.surface == sf.id
                 sf.hidden = maximized.client != 0 && !big
-                let frame = if big { tile(0, 1, reserved, width, height) } else { tile(place_of(orders, sf.order), orders.len().to_u32(), reserved, width, height) }
+                let frame = if big { tile(0, 1, reserved, width, usable) } else { tile(place_of(orders, sf.order), orders.len().to_u32(), reserved, width, usable) }
                 let title: u32 = if sf.decorated { TITLE } else { 0 }
                 let area = Area { x: frame.x, y: frame.y + title, width: frame.width, height: less(frame.height, title) }
                 sf.x = area.x
@@ -196,6 +208,8 @@ fn arrange(mut clients: Vec<Client>, focused: Target, maximized: Target, width: 
                 sf.y = y
             }
         }
+        // After the windows, which menus hang from.
+        arrange_popups(mut c, width, height)
     }
 }
 
@@ -216,10 +230,21 @@ fn compose(clients: Vec<Client>, focused: Target, screen: Screen) needs { std.Un
     paint_layer(clients, 0, screen)
     for c in clients {
         for sf in c.surfaces {
-            if sf.mapped && sf.toplevel != 0 && !sf.hidden { paint_window(sf, focused.client == c.id && focused.surface == sf.id, screen) }
+            if sf.mapped && sf.toplevel != 0 && !sf.hidden && !sf.minimized { paint_window(sf, focused.client == c.id && focused.surface == sf.id, screen) }
         }
     }
     for layer in 1..LAYERS { paint_layer(clients, layer, screen) }
+    // Menus on top of everything.
+    for popup in popups(clients) {
+        for c in clients {
+            if c.id != popup.client { continue }
+            for sf in c.surfaces {
+                if sf.id == popup.surface {
+                    paint(sf, Area { x: sf.x, y: sf.y, width: sf.sent_width, height: sf.sent_height }, sf.geometry_x, sf.geometry_y, screen)
+                }
+            }
+        }
+    }
 }
 
 fn paint_layer(clients: Vec<Client>, layer: u32, screen: Screen) needs { std.Unsafe } {
@@ -257,7 +282,11 @@ fn paint(sf: Surface, area: Area, from_x: u32, from_y: u32, screen: Screen) need
         let row = ((area.y + y) * screen.width + area.x).to_u64()
         let from = ((from_y + y) * sf.width + from_x).to_u64()
         for x in 0..width {
-            write_word(screen.pixels, row + x.to_u64(), sf.pixels[from + x.to_u64()])
+            let pixel = sf.pixels[from + x.to_u64()]
+            // Bars and menus leave fully transparent pixels around what they draw. Windows
+            // may use a format with no alpha, so theirs are always copied.
+            if sf.role != 0 && pixel < 0x01000000 { continue }
+            write_word(screen.pixels, row + x.to_u64(), pixel)
         }
     }
 }

@@ -24,10 +24,14 @@ const POPUP: u32 = 19
 const DECORATIONS: u32 = 20
 const DECORATION: u32 = 21
 const DATA_MANAGER: u32 = 22
-const INERT: u32 = 23
+const TASK_MANAGER: u32 = 24
+const TASK: u32 = 25
+const DATA_SOURCE: u32 = 26
+const DATA_DEVICE: u32 = 27
+const OFFER: u32 = 28
 
 /// What we advertise; a global's name is its position here, from 1.
-const GLOBALS: [(str, u32, u32); 9] = [
+const GLOBALS: [(str, u32, u32); 10] = [
     ("wl_compositor", 4, COMPOSITOR)
     ("wl_shm", 1, SHM)
     ("zwlr_layer_shell_v1", 1, LAYER_SHELL)
@@ -37,6 +41,7 @@ const GLOBALS: [(str, u32, u32); 9] = [
     ("xdg_wm_base", 1, WM_BASE)
     ("zxdg_decoration_manager_v1", 1, DECORATIONS)
     ("wl_data_device_manager", 1, DATA_MANAGER)
+    ("zwlr_foreign_toplevel_manager_v1", 1, TASK_MANAGER)
 ]
 
 /// Shared memory of a client. It is unmapped once the pool and its buffers are all gone.
@@ -59,6 +64,16 @@ struct Client {
     surfaces: Vec<Surface> = []
     pointer: u32 = 0
     keyboard: u32 = 0
+    /// Its task bar object, and the windows it was told about.
+    manager: u32 = 0
+    tasks: Vec<Task> = []
+    next_server_id: u32 = 0xff000000
+    positioners: Map<u32, Positioner> = Map.new()
+    next_popup: u32 = 1
+    device: u32 = 0
+    mimes: Vec<Mime> = []
+    pastes: Vec<Paste> = []
+    actions: Vec<Action> = []
 }
 
 /// `wl_registry.global`.
@@ -138,12 +153,39 @@ fn request(mut c: Client, mut seat: Seat, s: Scratch, m: Message) needs { Sys, s
         c.surfaces.push(Surface { id: a[0], frames: [], pixels: [] })
     } else if kind == COMPOSITOR && m.opcode == 1 {
         c.kinds.insert(a[0], REGION)
-    } else if (kind == REGION || kind == POSITIONER || kind == SUBSURFACE || kind == DECORATION || kind == POPUP) && m.opcode == 0 {
+    } else if (kind == REGION || kind == SUBSURFACE || kind == DECORATION) && m.opcode == 0 {
         forget(mut c, m.object)
     } else if kind == SUBCOMPOSITOR && m.opcode == 1 {
         c.kinds.insert(a[0], SUBSURFACE)
     } else if kind == WM_BASE && m.opcode == 1 {
         c.kinds.insert(a[0], POSITIONER)
+    } else if kind == POSITIONER {
+        positioner_request(mut c, m.object, m.opcode, a)
+    } else if kind == POPUP {
+        for sf in mut c.surfaces {
+            if sf.popup != m.object { continue }
+            if m.opcode == 0 {
+                sf.popup = 0
+                sf.mapped = false
+            } else if m.opcode == 1 {
+                sf.grabbed = true
+            }
+        }
+        if m.opcode == 0 { forget(mut c, m.object) }
+    } else if kind == TASK {
+        task_request(mut c, m.object, m.opcode)
+    } else if kind == DATA_SOURCE {
+        source_request(mut c, m.object, m.opcode, a)
+    } else if kind == OFFER {
+        offer_request(mut c, m.object, m.opcode, a)
+    } else if kind == DATA_MANAGER && m.opcode == 0 {
+        c.kinds.insert(a[0], DATA_SOURCE)
+    } else if kind == DATA_MANAGER && m.opcode == 1 {
+        c.kinds.insert(a[0], DATA_DEVICE)
+        c.device = a[0]
+    } else if kind == DATA_DEVICE && m.opcode == 1 {
+        // set_selection(source, serial)
+        c.actions.push(Action { kind: SELECT, value: a[0] })
     } else if kind == WM_BASE && m.opcode == 2 {
         // get_xdg_surface(new id, surface)
         c.kinds.insert(a[0], XDG_SURFACE)
@@ -164,6 +206,10 @@ fn request(mut c: Client, mut seat: Seat, s: Scratch, m: Message) needs { Sys, s
         for sf in mut c.surfaces {
             if sf.toplevel == m.object { sf.title = read_string(a, 0) }
         }
+    } else if kind == TOPLEVEL && m.opcode == 3 {
+        for sf in mut c.surfaces {
+            if sf.toplevel == m.object { sf.app_id = read_string(a, 0) }
+        }
     } else if kind == DECORATIONS && m.opcode == 1 {
         // We draw the frame, so the app should not: mode 2 is server side.
         c.kinds.insert(a[0], DECORATION)
@@ -171,9 +217,6 @@ fn request(mut c: Client, mut seat: Seat, s: Scratch, m: Message) needs { Sys, s
             if sf.toplevel == a[1] { sf.decorated = true }
         }
         message(mut c.out, a[0], 0, [2])
-    } else if kind == DATA_MANAGER {
-        // Sources and devices are accepted and ignored: no clipboard yet.
-        c.kinds.insert(a[0], INERT)
     } else if kind == LAYER_SHELL && m.opcode == 0 {
         // new id, surface, output, layer, namespace
         c.kinds.insert(a[0], LAYER_SURFACE)
@@ -266,6 +309,8 @@ fn bound(mut c: Client, seat: Seat, kind: u32, id: u32) {
         // ARGB8888 and XRGB8888.
         message(mut c.out, id, 0, [0])
         message(mut c.out, id, 0, [1])
+    } else if kind == TASK_MANAGER {
+        c.manager = id
     } else if kind == OUTPUT {
         output_events(mut c.out, id, seat.width, seat.height)
     }
@@ -301,9 +346,30 @@ fn xdg_request(mut c: Client, object: u32, opcode: u32, a: [u32]) {
             if sf.xdg == object { sf.toplevel = a[0] }
         }
     } else if opcode == 2 {
-        // Menus are not supported yet: dismiss the popup at once.
+        // get_popup(new id, parent xdg_surface, positioner)
         c.kinds.insert(a[0], POPUP)
-        message(mut c.out, a[0], 1, [])
+        if a[1] == 0 {
+            // A menu of a bar is not supported: close it at once.
+            message(mut c.out, a[0], 1, [])
+            return
+        }
+        let p = c.positioners.lookup(a[2]) ?? Positioner {}
+        let (x, y) = placement(p)
+        let number = c.next_popup
+        c.next_popup += 1
+        for sf in mut c.surfaces {
+            if sf.xdg == object {
+                sf.popup = a[0]
+                sf.popup_order = number
+                sf.parent = a[1]
+                sf.popup_x = unsigned(x)
+                sf.popup_y = unsigned(y)
+                sf.want_width = p.width
+                sf.want_height = p.height
+                sf.committed = false
+                sf.sent_width = 0
+            }
+        }
     } else if opcode == 3 {
         for sf in mut c.surfaces {
             if sf.xdg == object {

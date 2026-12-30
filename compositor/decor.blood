@@ -11,6 +11,7 @@ const DIM_TEXT: u32 = 0x8a8a8a
 const BAR: u32 = 1
 const MAXIMIZE: u32 = 2
 const CLOSE: u32 = 3
+const HIDE: u32 = 4
 
 /// The seven rows of a 5x7 letter, the leftmost dot in bit 16.
 fn glyph(c: u32) -> [u32; 7] {
@@ -122,7 +123,10 @@ fn draw_title(sf: Surface, focused: bool, screen: Screen) needs { std.Unsafe } {
         }
     }
     let buttons = less(sf.x + sf.sent_width, BUTTON_WIDTH * 2)
-    draw_text(screen, sf.x + 26, top + 6, less(buttons, 6), sf.title, color)
+    let hide = less(buttons, BUTTON_WIDTH)
+    draw_text(screen, sf.x + 26, top + 6, less(hide, 6), sf.title, color)
+    // Minimize: a low line.
+    fill(screen, Area { x: hide + 9, y: top + 16, width: 10, height: 2 }, color)
     // Maximize: a hollow square.
     fill(screen, Area { x: buttons + 9, y: top + 8, width: 10, height: 10 }, color)
     fill(screen, Area { x: buttons + 11, y: top + 10, width: 6, height: 6 }, BAR_COLOR)
@@ -137,13 +141,15 @@ fn draw_title(sf: Surface, focused: bool, screen: Screen) needs { std.Unsafe } {
 
 /// Which part of `sf`'s title bar is at the point, 0 for none.
 fn title_part(sf: Surface, x: u32, y: u32) -> u32 {
-    if !sf.decorated || sf.hidden || !sf.mapped { return 0 }
+    if !sf.decorated || sf.hidden || sf.minimized || !sf.mapped { return 0 }
     if x < sf.x || x >= sf.x + sf.sent_width || y >= sf.y || y + TITLE < sf.y { return 0 }
     let right = sf.x + sf.sent_width
     if x >= less(right, BUTTON_WIDTH) {
         CLOSE
     } else if x >= less(right, BUTTON_WIDTH * 2) {
         MAXIMIZE
+    } else if x >= less(right, BUTTON_WIDTH * 3) {
+        HIDE
     } else {
         BAR
     }
@@ -154,6 +160,7 @@ test "title bar parts" {
     assert title_part(w, 20, 40) == BAR
     assert title_part(w, 200, 40) == CLOSE
     assert title_part(w, 170, 40) == MAXIMIZE
+    assert title_part(w, 140, 40) == HIDE
     assert title_part(w, 20, 70) == 0
     assert plain('Ñ') == 'n'
 }

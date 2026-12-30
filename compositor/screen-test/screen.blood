@@ -1,0 +1,224 @@
+/// Can Clot drive the screen itself? Paints it red for five seconds through the kernel's
+/// DRM interface and puts it back. Run it from a text console (Ctrl+Alt+F3).
+/// `screen probe` only reads what is connected and changes nothing.
+namespace screen
+
+extern service Sys {
+    fn open(path: std.ffi.CStr, flags: i32) -> i32 = "open"
+    fn ioctl(fd: i32, request: u64, argument: u64) -> i32 = "ioctl"
+    fn malloc(size: u64) -> u64 = "malloc"
+    fn mmap(addr: u64, len: u64, prot: i32, flags: i32, fd: i32, offset: u64) -> u64 = "mmap"
+    fn munmap(addr: u64, len: u64) -> i32 = "munmap"
+    fn close(fd: i32) -> i32 = "close"
+    fn sleep(seconds: u32) -> u32 = "sleep"
+}
+
+// Request numbers from <drm/drm.h>: direction, size of the struct, 'd', number.
+const SET_MASTER: u64 = 0x641e
+const DROP_MASTER: u64 = 0x641f
+const GET_RESOURCES: u64 = 0xc04064a0
+const GET_CRTC: u64 = 0xc06864a1
+const SET_CRTC: u64 = 0xc06864a2
+const GET_ENCODER: u64 = 0xc01464a6
+const GET_CONNECTOR: u64 = 0xc05064a7
+const ADD_FB: u64 = 0xc01c64ae
+const REMOVE_FB: u64 = 0xc00464af
+const CREATE_DUMB: u64 = 0xc02064b2
+const MAP_DUMB: u64 = 0xc01064b3
+const DESTROY_DUMB: u64 = 0xc00464b4
+
+const CONNECTED: u32 = 1
+const RED: u32 = 0xdc1f3a
+const DARK: u32 = 0x0a0a0a
+/// `O_RDWR | O_CLOEXEC`.
+const OPEN_FLAGS: i32 = 0x80002
+/// Words in `drm_mode_crtc`, and where its mode starts.
+const CRTC_WORDS: u64 = 26
+const MODE_AT: u64 = 9
+const MODE_WORDS: u64 = 17
+
+fn get(address: u64, index: u64) -> u32 needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u32>(address).read_at(index)
+}
+
+fn put(address: u64, index: u64, value: u32) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u32>(address).write_at(index, value)
+}
+
+fn put_long(address: u64, index: u64, value: u64) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u64>(address).write_at(index, value)
+}
+
+/// Zeroed memory for an argument of `words` 32-bit words. Freed when the process ends.
+fn zeroed(words: u64) -> u64 needs { Sys, std.Unsafe } {
+    let at = Sys.malloc(words * 4)
+    for i in 0..words { put(at, i, 0) }
+    at
+}
+
+/// A screen that is plugged in, and how it is being shown.
+@derive(Copy)
+struct Output { connector: u32, encoder: u32, crtc: u32, modes: u64, width: u32, height: u32 }
+
+/// Width and height of a `drm_mode_modeinfo`.
+fn mode_size(mode: u64) -> (u32, u32) needs { std.Unsafe } {
+    (get(mode, 1) % 65536, get(mode, 3) / 65536)
+}
+
+/// The first connected screen, with the pipe that drives it.
+fn find_output(card: i32) -> Option<Output> needs { Sys, std.Unsafe } {
+    // Ask twice: first how many, then with room for them.
+    let resources = zeroed(16)
+    if Sys.ioctl(card, GET_RESOURCES, resources) != 0 { return .None }
+    let crtc_count = get(resources, 9)
+    let connector_count = get(resources, 10)
+    if crtc_count == 0 || connector_count == 0 { return .None }
+    let crtcs = zeroed(crtc_count.to_u64())
+    let connectors = zeroed(connector_count.to_u64())
+    let again = zeroed(16)
+    put_long(again, 1, crtcs)
+    put_long(again, 2, connectors)
+    put(again, 9, crtc_count)
+    put(again, 10, connector_count)
+    if Sys.ioctl(card, GET_RESOURCES, again) != 0 { return .None }
+    for i in 0..connector_count.to_u64() {
+        let id = get(connectors, i)
+        let info = zeroed(20)
+        put(info, 12, id)
+        if Sys.ioctl(card, GET_CONNECTOR, info) != 0 { continue }
+        let mode_count = get(info, 8)
+        if get(info, 15) != CONNECTED || mode_count == 0 { continue }
+        let modes = zeroed(mode_count.to_u64() * MODE_WORDS)
+        let filled = zeroed(20)
+        put_long(filled, 1, modes)
+        put(filled, 8, mode_count)
+        put(filled, 12, id)
+        if Sys.ioctl(card, GET_CONNECTOR, filled) != 0 { continue }
+        let encoder_id = get(filled, 11)
+        let crtc = get(crtcs, 0)
+        if encoder_id != 0 {
+            let encoder = zeroed(5)
+            put(encoder, 0, encoder_id)
+            if Sys.ioctl(card, GET_ENCODER, encoder) == 0 && get(encoder, 2) != 0 { crtc = get(encoder, 2) }
+        }
+        let (width, height) = mode_size(modes)
+        return .Some(Output { connector: id, encoder: encoder_id, crtc: crtc, modes: modes, width: width, height: height })
+    }
+    .None
+}
+
+/// Opens the first graphics card that has a screen plugged in.
+fn open_card() -> Option<(i32, Output)> needs { Sys, std.Unsafe } {
+    for path in [c"/dev/dri/card0", c"/dev/dri/card1", c"/dev/dri/card2"] {
+        let card = Sys.open(path, OPEN_FLAGS)
+        if card < 0 { continue }
+        if find_output(card) is .Some(output) { return .Some((card, output)) }
+        let _ = Sys.close(card)
+    }
+    .None
+}
+
+/// Shows framebuffer `fb` with `mode` on the output. True if the kernel accepted.
+fn show(card: i32, output: Output, fb: u32, mode: u64) -> bool needs { Sys, std.Unsafe } {
+    let connector = zeroed(1)
+    put(connector, 0, output.connector)
+    let request = zeroed(CRTC_WORDS)
+    put_long(request, 0, connector)
+    put(request, 2, 1)
+    put(request, 3, output.crtc)
+    put(request, 4, fb)
+    put(request, 8, 1)
+    for i in 0..MODE_WORDS { put(request, MODE_AT + i, get(mode, i)) }
+    Sys.ioctl(card, SET_CRTC, request) == 0
+}
+
+/// Red with a dark frame, so it can not be mistaken for anything else.
+fn draw(pixels: u64, width: u32, height: u32, pitch: u32) needs { std.Unsafe } {
+    let row_words = (pitch / 4).to_u64()
+    for y in 0..height {
+        let edge_row = y < 40 || y + 40 >= height
+        for x in 0..width {
+            let color = if edge_row || x < 40 || x + 40 >= width { DARK } else { RED }
+            put(pixels, y.to_u64() * row_words + x.to_u64(), color)
+        }
+    }
+}
+
+/// Makes a framebuffer the size of the screen, shows it, waits and restores.
+fn paint(card: i32, output: Output) -> u8 needs { Sys, std.Unsafe, std.sys.Stdio } {
+    if Sys.ioctl(card, SET_MASTER, 0) != 0 {
+        std.sys.Stdio.eprintln("the screen belongs to someone else: run this from a text console (Ctrl+Alt+F3)")
+        return 1
+    }
+    // What is on the screen now, to put it back.
+    let before = zeroed(CRTC_WORDS)
+    put(before, 3, output.crtc)
+    let had = Sys.ioctl(card, GET_CRTC, before) == 0 && get(before, 8) != 0
+    // Keep the current resolution if there is one, else the screen's preferred mode.
+    let mode = if had { before + MODE_AT * 4 } else { output.modes }
+    let (width, height) = mode_size(mode)
+
+    let dumb = zeroed(8)
+    put(dumb, 0, height)
+    put(dumb, 1, width)
+    put(dumb, 2, 32)
+    if Sys.ioctl(card, CREATE_DUMB, dumb) != 0 { return 2 }
+    let handle = get(dumb, 4)
+    let pitch = get(dumb, 5)
+    let size = std.ffi.MutPtr.from_raw<u64>(dumb).read_at(3)
+    let framebuffer = zeroed(7)
+    put(framebuffer, 1, width)
+    put(framebuffer, 2, height)
+    put(framebuffer, 3, pitch)
+    put(framebuffer, 4, 32)
+    put(framebuffer, 5, 24)
+    put(framebuffer, 6, handle)
+    if Sys.ioctl(card, ADD_FB, framebuffer) != 0 { return 3 }
+    let fb = get(framebuffer, 0)
+    let map = zeroed(4)
+    put(map, 0, handle)
+    if Sys.ioctl(card, MAP_DUMB, map) != 0 { return 4 }
+    let pixels = Sys.mmap(0, size, 3, 1, card, std.ffi.MutPtr.from_raw<u64>(map).read_at(1))
+    if pixels == 0xffffffffffffffff { return 5 }
+    draw(pixels, width, height, pitch)
+
+    let shown = show(card, output, fb, mode)
+    if shown {
+        std.sys.Stdio.eprintln("painting $width x $height for five seconds")
+        let _ = Sys.sleep(5)
+        if had {
+            if !show(card, output, get(before, 4), before + MODE_AT * 4) {
+                std.sys.Stdio.eprintln("could not restore: switch consoles with Ctrl+Alt+F1")
+            }
+        }
+    } else {
+        std.sys.Stdio.eprintln("the kernel refused to show the picture")
+    }
+    let _ = Sys.munmap(pixels, size)
+    let id = zeroed(1)
+    put(id, 0, fb)
+    let _ = Sys.ioctl(card, REMOVE_FB, id)
+    let gem = zeroed(1)
+    put(gem, 0, handle)
+    let _ = Sys.ioctl(card, DESTROY_DUMB, gem)
+    let _ = Sys.ioctl(card, DROP_MASTER, 0)
+    if shown { 0 } else { 6 }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        provide { std.Unsafe } {
+            provide { Sys } {
+                let args = std.os.args()
+                let probe = args.len() > 0 && args[0] == "probe"
+                let .Some(found) = open_card() else {
+                    std.sys.Stdio.eprintln("no graphics card with a screen, or no permission")
+                    return 1
+                }
+                let (card, output) = found
+                std.sys.Stdio.eprintln("screen ${output.width} x ${output.height}, connector ${output.connector}, pipe ${output.crtc}")
+                if probe { 0 } else { paint(card, output) }
+            }
+        }
+    }
+}

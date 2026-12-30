@@ -45,6 +45,21 @@ fn serve_client(mut c: Client, mut seat: Seat, s: Scratch) needs { Sys, std.Unsa
     }
 }
 
+/// Carries out what clients asked that reaches beyond themselves.
+fn apply_actions(mut clients: Vec<Client>, mut seat: Seat) {
+    let pending: Vec<(u32, Action)> = []
+    for c in mut clients {
+        for action in move std.mem.take(mut c.actions) { pending.push((c.id, action)) }
+    }
+    for entry in pending {
+        if entry.1.kind == SELECT {
+            select(mut clients, mut seat.selection, entry.0, entry.1.value)
+        } else {
+            window_action(mut clients, mut seat, entry.1)
+        }
+    }
+}
+
 /// `WM_CLICK="x y"` clicks there two seconds after starting, to test without a mouse.
 fn scripted_click(text: str) -> Option<(u32, u32)> {
     let parts = text.split(" ")
@@ -80,7 +95,9 @@ fn serve(host_path: str, path: str, screenshot: str, click: str, debug: bool) ne
     let frames: u64 = 0
     let pending = scripted_click(click)
     let next_order: u32 = 1
-    let open_windows: u64 = 0
+    let newest_window: u32 = 0
+    let offered = Selection { client: 0, source: 0 }
+    let offered_to: u32 = 0
     let shown_focus = Target { client: 0, surface: 0 }
     let shown_maximized = Target { client: 0, surface: 0 }
     let started = Sys.time(0)
@@ -91,7 +108,9 @@ fn serve(host_path: str, path: str, screenshot: str, click: str, debug: bool) ne
             seat.height = host.height
             changed = true
         }
-        keep_window_focus(clients, mut seat, mut open_windows)
+        apply_actions(mut clients, mut seat)
+        deliver_pastes(mut clients, seat.selection, from_client)
+        keep_window_focus(clients, mut seat, mut newest_window)
         if seat.window != shown_focus || seat.maximized != shown_maximized {
             shown_focus = seat.window
             shown_maximized = seat.maximized
@@ -107,6 +126,14 @@ fn serve(host_path: str, path: str, screenshot: str, click: str, debug: bool) ne
             frames += 1
             if debug { std.sys.Stdio.eprintln("frame $frames in buffer $i") }
             if !screenshot.is_empty() { save(screen, screenshot)? }
+        }
+        sync_tasks(mut clients, seat.window)
+        // Before the keyboard arrives, so the app already knows what it can paste.
+        let to = wants_keyboard(clients, seat.window).client
+        if to != offered_to || seat.selection != offered {
+            offer_selection(mut clients, seat.selection, to)
+            offered_to = to
+            offered = seat.selection
         }
         focus_keyboard(mut clients, mut seat)
         for c in mut clients { flush_client(mut c) }
@@ -162,6 +189,7 @@ fn serve(host_path: str, path: str, screenshot: str, click: str, debug: bool) ne
             if c.alive {
                 kept.push(move c)
             } else {
+                if seat.selection.client == c.id { seat.selection = Selection { client: 0, source: 0 } }
                 drop_client(mut c)
                 changed = true
             }

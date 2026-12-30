@@ -1,0 +1,94 @@
+/// Copy and paste between the apps inside the compositor (`wl_data_device`).
+namespace wm
+
+/// A type a data source offers.
+struct Mime { source: u32, name: str }
+
+fn source_request(mut c: Client, object: u32, opcode: u32, a: [u32]) {
+    if opcode == 0 {
+        c.mimes.push(Mime { source: object, name: read_string(a, 0) })
+    } else if opcode == 1 {
+        let kept: Vec<Mime> = []
+        for mime in move std.mem.take(mut c.mimes) {
+            if mime.source != object { kept.push(move mime) }
+        }
+        c.mimes = kept
+        forget(mut c, object)
+    }
+}
+
+/// An app wants the clipboard's content written into the descriptor it passed.
+fn offer_request(mut c: Client, object: u32, opcode: u32, a: [u32]) {
+    if opcode == 1 {
+        if c.fds.is_empty() { return }
+        let fd = c.fds[0]
+        let rest: Vec<i32> = []
+        for i in 1..c.fds.len() { rest.push(c.fds[i]) }
+        c.fds = rest
+        let mime: Vec<u32> = []
+        for i in 0..a.len() { mime.push(a[i]) }
+        c.pastes.push(Paste { fd: fd, mime: mime })
+    } else if opcode == 2 {
+        let _ = c.kinds.remove(object)
+    }
+}
+
+/// A request to paste: where to write, and the type as it came on the wire.
+struct Paste { fd: i32, mime: Vec<u32> }
+
+/// Who owns the clipboard.
+@derive(Copy, Eq)
+struct Selection { client: u32, source: u32 }
+
+/// Hands each pending paste to the source, with the descriptor to write into.
+fn deliver_pastes(mut clients: Vec<Client>, selection: Selection, s: Scratch) needs { Sys, std.Unsafe } {
+    let pending: Vec<Paste> = []
+    for c in mut clients {
+        for paste in move std.mem.take(mut c.pastes) { pending.push(move paste) }
+    }
+    for paste in pending {
+        for c in mut clients {
+            if c.id != selection.client { continue }
+            // What is already queued must arrive first.
+            flush_client(mut c)
+            // wl_data_source.send(mime type)
+            let words: Vec<u32> = [selection.source, (8 + paste.mime.len().to_u32() * 4) * 65536 + 1]
+            for word in paste.mime { words.push(word) }
+            if !send_with_fd(c.fd, s, words.view_of(), paste.fd) { c.alive = false }
+        }
+        let _ = Sys.close(paste.fd)
+    }
+}
+
+/// The app that has the keyboard learns what there is to paste.
+fn offer_selection(mut clients: Vec<Client>, selection: Selection, to: u32) {
+    let names: Vec<str> = []
+    for c in clients {
+        if c.id != selection.client { continue }
+        for mime in c.mimes {
+            if mime.source == selection.source { names.push(mime.name.clone()) }
+        }
+    }
+    for c in mut clients {
+        if c.id != to || c.device == 0 { continue }
+        if names.is_empty() {
+            message(mut c.out, c.device, 5, [0])
+            continue
+        }
+        let offer = server_id(mut c)
+        c.kinds.insert(offer, OFFER)
+        message(mut c.out, c.device, 0, [offer])
+        for name in names { string_message(mut c.out, offer, 0, name) }
+        message(mut c.out, c.device, 5, [offer])
+    }
+}
+
+/// Makes `source` of `client` the clipboard, and tells the previous owner it lost it.
+fn select(mut clients: Vec<Client>, mut selection: Selection, client: u32, source: u32) {
+    for c in mut clients {
+        if c.id == selection.client && selection.source != 0 && (selection.client != client || selection.source != source) {
+            message(mut c.out, selection.source, 2, [])
+        }
+    }
+    selection = Selection { client: client, source: source }
+}

@@ -17,6 +17,7 @@ struct Seat {
     keys: Target = Target { client: 0, surface: 0 }
     window: Target = Target { client: 0, surface: 0 }
     maximized: Target = Target { client: 0, surface: 0 }
+    selection: Selection = Selection { client: 0, source: 0 }
     keymap_fd: i32 = -1
     keymap_size: u32 = 0
     depressed: u32 = 0
@@ -34,9 +35,10 @@ fn send_keymap(mut c: Client, seat: Seat, s: Scratch) needs { Sys, std.Unsafe } 
 }
 
 fn hit(sf: Surface, x: u32, y: u32) -> bool {
-    if sf.hidden { return false }
-    let width = if sf.toplevel != 0 { sf.sent_width } else { sf.width }
-    let height = if sf.toplevel != 0 { sf.sent_height } else { sf.height }
+    if sf.hidden || sf.minimized { return false }
+    let sized = sf.toplevel != 0 || sf.popup != 0
+    let width = if sized { sf.sent_width } else { sf.width }
+    let height = if sized { sf.sent_height } else { sf.height }
     sf.mapped && x >= sf.x && x < sf.x + width && y >= sf.y && y < sf.y + height
 }
 
@@ -60,10 +62,15 @@ fn surface_at(clients: Vec<Client>, x: u32, y: u32) -> Target {
             }
         }
     }
+    for c in clients {
+        for sf in c.surfaces {
+            if sf.popup != 0 && hit(sf, x, y) { found = Target { client: c.id, surface: sf.id } }
+        }
+    }
     found
 }
 
-/// The mapped windows, oldest first.
+/// The mapped windows that are not minimized, oldest first.
 fn windows(clients: Vec<Client>) -> Vec<Target> {
     let found: Vec<Target> = []
     for order in window_orders(clients) {
@@ -76,8 +83,20 @@ fn windows(clients: Vec<Client>) -> Vec<Target> {
     found
 }
 
-/// Keeps a window focused: a newly mapped one, or the last when the focused one closes.
-fn keep_window_focus(clients: Vec<Client>, mut seat: Seat, mut seen: u64) {
+/// The highest `order` among the windows on screen.
+fn newest_window(clients: Vec<Client>) -> u32 {
+    let newest: u32 = 0
+    for c in clients {
+        for sf in c.surfaces {
+            if sf.toplevel != 0 && sf.mapped && !sf.minimized && sf.order > newest { newest = sf.order }
+        }
+    }
+    newest
+}
+
+/// Keeps a window focused: a newly opened one, or the last when the focused one goes
+/// away. `seen` is the newest window so far.
+fn keep_window_focus(clients: Vec<Client>, mut seat: Seat, mut seen: u32) {
     let open = windows(clients)
     let still = false
     let big = false
@@ -85,19 +104,23 @@ fn keep_window_focus(clients: Vec<Client>, mut seat: Seat, mut seen: u64) {
         if w == seat.window { still = true }
         if w == seat.maximized { big = true }
     }
-    // A new window or a closed one ends the maximized view.
-    if !big || open.len() > seen { seat.maximized = Target { client: 0, surface: 0 } }
-    if open.len() > seen || (!still && !open.is_empty()) {
+    // Only mapped windows count: one that has not drawn yet cannot take the focus.
+    let newest = newest_window(clients)
+    let opened = newest > seen
+    // A new window, or the maximized one going away, ends the maximized view.
+    if !big || opened { seat.maximized = Target { client: 0, surface: 0 } }
+    if !open.is_empty() && (opened || !still) {
         seat.window = open[open.len() - 1]
     } else if !still {
         seat.window = Target { client: 0, surface: 0 }
     }
-    seen = open.len()
+    if opened { seen = newest }
 }
 
-/// A layer surface that asked for the keyboard comes first, then the focused window.
+/// A layer surface that asked for the keyboard comes first, then an open menu, then the
+/// focused window.
 fn wants_keyboard(clients: Vec<Client>, window: Target) -> Target {
-    let found = window
+    let found = grabbing(clients) ?? window
     for c in clients {
         for sf in c.surfaces {
             if sf.mapped && sf.role != 0 && sf.interactive { found = Target { client: c.id, surface: sf.id } }
@@ -192,6 +215,19 @@ fn focus_keyboard(mut clients: Vec<Client>, mut seat: Seat) {
 
 fn button(mut clients: Vec<Client>, mut seat: Seat, code: u32, state: u32) {
     seat.serial += 1
+    // A press outside an open menu closes it, and does nothing else.
+    if state == 1 && grabbing(clients) is .Some(menu) {
+        let on_menu = false
+        for popup in popups(clients) {
+            if popup == seat.pointer { on_menu = true }
+        }
+        if !on_menu {
+            for c in mut clients {
+                if c.id == menu.client { dismiss_popups(mut c) }
+            }
+            return
+        }
+    }
     // A left press on a title bar is ours, not the app's.
     if code == 0x110 && state == 1 && seat.pointer.client == 0 {
         title_click(mut clients, mut seat)
@@ -226,6 +262,13 @@ fn title_click(mut clients: Vec<Client>, mut seat: Seat) {
     seat.window = target
     if part == MAXIMIZE {
         seat.maximized = if seat.maximized == target { Target { client: 0, surface: 0 } } else { target }
+    } else if part == HIDE {
+        for c in mut clients {
+            if c.id != target.client { continue }
+            for sf in mut c.surfaces {
+                if sf.id == target.surface { sf.minimized = true }
+            }
+        }
     } else if part == CLOSE {
         for c in mut clients {
             if c.id == target.client { close_window(mut c, target.surface) }
@@ -303,4 +346,21 @@ test "the topmost surface gets the pointer" {
     assert surface_at(clients, 10, 10).surface == 2
     assert surface_at(clients, 10, 100).surface == 1
     assert surface_at(clients, 2000, 100).client == 0
+}
+
+test "a window takes the focus when it first draws" {
+    let c = Client { id: 7, fd: -1, out: std.bytes.Bytes.new() }
+    c.surfaces.push(Surface { id: 1, toplevel: 10, order: 1, mapped: true, frames: [], pixels: [] })
+    c.surfaces.push(Surface { id: 2, toplevel: 11, order: 2, frames: [], pixels: [] })
+    let clients: Vec<Client> = []
+    clients.push(move c)
+    let seat = Seat { width: 960, height: 540 }
+    let seen: u32 = 0
+    keep_window_focus(clients, mut seat, mut seen)
+    assert seat.window.surface == 1
+    for client in mut clients {
+        for sf in mut client.surfaces { sf.mapped = true }
+    }
+    keep_window_focus(clients, mut seat, mut seen)
+    assert seat.window.surface == 2
 }

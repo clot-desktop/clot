@@ -1,0 +1,176 @@
+/// Menus: `xdg_popup` surfaces, placed next to their parent as `xdg_positioner` says.
+namespace wm
+
+/// Numbers that arrive as `u32` but mean negative values too.
+fn signed(n: u32) -> i32 {
+    if n < 0x80000000 { n.to_i32() } else { -((0xffffffff - n).to_i32()) - 1 }
+}
+
+fn unsigned(n: i32) -> u32 {
+    if n >= 0 { n.to_u32() } else { 0xffffffff - (-(n + 1)).to_u32() }
+}
+
+/// Size, the rectangle it hangs from, which point of it, which way it grows and an offset.
+@derive(Copy)
+struct Positioner {
+    width: u32 = 0
+    height: u32 = 0
+    rect_x: u32 = 0
+    rect_y: u32 = 0
+    rect_width: u32 = 0
+    rect_height: u32 = 0
+    anchor: u32 = 0
+    gravity: u32 = 0
+    offset_x: u32 = 0
+    offset_y: u32 = 0
+}
+
+fn positioner_request(mut c: Client, object: u32, opcode: u32, a: [u32]) {
+    if opcode == 0 {
+        let _ = c.positioners.remove(object)
+        forget(mut c, object)
+        return
+    }
+    let p = c.positioners.lookup(object) ?? Positioner {}
+    if opcode == 1 {
+        p.width = a[0]
+        p.height = a[1]
+    } else if opcode == 2 {
+        p.rect_x = a[0]
+        p.rect_y = a[1]
+        p.rect_width = a[2]
+        p.rect_height = a[3]
+    } else if opcode == 3 {
+        p.anchor = a[0]
+    } else if opcode == 4 {
+        p.gravity = a[0]
+    } else if opcode == 6 {
+        p.offset_x = a[0]
+        p.offset_y = a[1]
+    }
+    c.positioners.insert(object, p)
+}
+
+// The protocol's edges and corners.
+fn leftward(edge: u32) -> bool { edge == 3 || edge == 5 || edge == 6 }
+fn rightward(edge: u32) -> bool { edge == 4 || edge == 7 || edge == 8 }
+fn upward(edge: u32) -> bool { edge == 1 || edge == 5 || edge == 7 }
+fn downward(edge: u32) -> bool { edge == 2 || edge == 6 || edge == 8 }
+
+/// Where the popup's top left corner goes, relative to its parent.
+fn placement(p: Positioner) -> (i32, i32) {
+    let width = signed(p.width)
+    let height = signed(p.height)
+    let x = signed(p.rect_x) + signed(p.offset_x)
+    let y = signed(p.rect_y) + signed(p.offset_y)
+    if rightward(p.anchor) { x += signed(p.rect_width) } else if !leftward(p.anchor) { x += signed(p.rect_width) / 2 }
+    if downward(p.anchor) { y += signed(p.rect_height) } else if !upward(p.anchor) { y += signed(p.rect_height) / 2 }
+    if leftward(p.gravity) { x -= width } else if !rightward(p.gravity) { x -= width / 2 }
+    if upward(p.gravity) { y -= height } else if !downward(p.gravity) { y -= height / 2 }
+    (x, y)
+}
+
+/// Slides a popup back inside the screen.
+fn inside(at: i32, size: u32, limit: u32) -> u32 {
+    let most = less(limit, size)
+    if at < 0 { 0 } else { min(at.to_u32(), most) }
+}
+
+/// Places the popups of one client, in the order they were opened so parents come first.
+fn arrange_popups(mut c: Client, screen_width: u32, screen_height: u32) {
+    let numbers: Vec<u32> = []
+    for sf in c.surfaces {
+        if sf.popup != 0 { numbers.push(sf.popup_order) }
+    }
+    numbers.sort()
+    for number in numbers {
+        let at = c.surfaces.len()
+        for i in 0..c.surfaces.len() {
+            if c.surfaces[i].popup != 0 && c.surfaces[i].popup_order == number { at = i }
+        }
+        if at == c.surfaces.len() { continue }
+        let parent = c.surfaces[at].parent
+        let base_x: u32 = 0
+        let base_y: u32 = 0
+        let shown = false
+        for i in 0..c.surfaces.len() {
+            if c.surfaces[i].xdg == parent && parent != 0 {
+                base_x = c.surfaces[i].x
+                base_y = c.surfaces[i].y
+                shown = c.surfaces[i].mapped && !c.surfaces[i].hidden && !c.surfaces[i].minimized
+            }
+        }
+        c.surfaces[at].hidden = !shown
+        let x = inside(signed(base_x) + signed(c.surfaces[at].popup_x), c.surfaces[at].want_width, screen_width)
+        let y = inside(signed(base_y) + signed(c.surfaces[at].popup_y), c.surfaces[at].want_height, screen_height)
+        c.surfaces[at].x = x
+        c.surfaces[at].y = y
+        if c.surfaces[at].committed && c.surfaces[at].sent_width == 0 {
+            let popup = c.surfaces[at].popup
+            let xdg = c.surfaces[at].xdg
+            let width = c.surfaces[at].want_width
+            let height = c.surfaces[at].want_height
+            message(mut c.out, popup, 0, [unsigned(signed(x) - signed(base_x)), unsigned(signed(y) - signed(base_y)), width, height])
+            message(mut c.out, xdg, 0, [1])
+            c.surfaces[at].sent_width = width
+            c.surfaces[at].sent_height = height
+        }
+    }
+}
+
+/// The open popups of all clients, oldest first.
+fn popups(clients: Vec<Client>) -> Vec<Target> {
+    let found: Vec<Target> = []
+    for c in clients {
+        for sf in c.surfaces {
+            if sf.popup != 0 && sf.mapped && !sf.hidden { found.push(Target { client: c.id, surface: sf.id }) }
+        }
+    }
+    found
+}
+
+/// The newest menu that asked to hold the input, if any.
+fn grabbing(clients: Vec<Client>) -> Option<Target> {
+    let found: Option<Target> = .None
+    let newest: u32 = 0
+    for c in clients {
+        for sf in c.surfaces {
+            if sf.popup != 0 && sf.grabbed && sf.mapped && sf.popup_order > newest {
+                newest = sf.popup_order
+                found = .Some(Target { client: c.id, surface: sf.id })
+            }
+        }
+    }
+    found
+}
+
+/// Tells a client to close its menus, the newest first.
+fn dismiss_popups(mut c: Client) {
+    let numbers: Vec<u32> = []
+    for sf in c.surfaces {
+        if sf.popup != 0 { numbers.push(sf.popup_order) }
+    }
+    numbers.sort()
+    for n in 0..numbers.len() {
+        let number = numbers[numbers.len() - 1 - n]
+        for i in 0..c.surfaces.len() {
+            if c.surfaces[i].popup != 0 && c.surfaces[i].popup_order == number {
+                let popup = c.surfaces[i].popup
+                c.surfaces[i].grabbed = false
+                message(mut c.out, popup, 1, [])
+            }
+        }
+    }
+}
+
+test "a menu hangs below its button" {
+    // Anchor bottom left, growing down and to the right.
+    let p = Positioner { width: 200, height: 100, rect_x: 10, rect_y: 5, rect_width: 30, rect_height: 20, anchor: 6, gravity: 8 }
+    assert placement(p) == (10, 25)
+    // Growing to the left from the bottom right corner.
+    let q = Positioner { width: 200, height: 100, rect_x: 10, rect_width: 30, rect_height: 20, anchor: 8, gravity: 6 }
+    assert placement(q) == (-160, 20)
+    assert signed(unsigned(-160)) == -160
+    assert inside(-4, 10, 100) == 0
+    assert inside(95, 10, 100) == 90
+}

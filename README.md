@@ -71,7 +71,7 @@ dock_pinned = org.kde.konsole, org.kde.dolphin, firefox   # .desktop names; empt
 
 The dock is the floating task bar at the bottom: click a window to bring it up, click the
 focused one to minimize it. It needs `wlr-foreign-toplevel-management` (labwc, Sway,
-Hyprland; not KWin, and not the experimental compositor yet).
+Hyprland and the experimental compositor; not KWin).
 
 ## Install the session
 
@@ -119,9 +119,13 @@ assets/           logo (assets/logo.py regenerates it) and screenshot
 
 `compositor/` is a Wayland compositor written only in Blood. It runs in a window of your
 current desktop, can be resized, hosts Clot's own pieces and tiles ordinary windows: the first one on the
-left, the rest stacked on the right. Konsole works; menus and the clipboard do not yet.
-Windows get a title bar with their name, maximize and close. Click to focus, <kbd>Alt</kbd> + <kbd>J</kbd> for the next window, <kbd>Alt</kbd> + <kbd>Q</kbd>
-to close it.
+left, the rest stacked on the right. Menus, copy and paste between its own apps and the task
+bar work. Windows get a title bar with their name, minimize, maximize and close. Click to
+focus, <kbd>Alt</kbd> + <kbd>J</kbd> for the next window, <kbd>Alt</kbd> + <kbd>Q</kbd> to
+close it.
+
+It does not yet drive the screen itself, share the clipboard with the outer desktop or drag
+and drop, and apps have to draw in software.
 
 ```sh
 cd compositor && blood build wm.main -o wm && ./run.sh
