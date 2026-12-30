@@ -296,13 +296,15 @@ const METER_FRAMES: u64 = 120
 /// A switch that never reports back is given up on.
 const FLIP_TIMEOUT_US: u64 = 100000
 
-fn report(mut m: Meter) needs { std.sys.Stdio } {
+/// `keys` and `modifiers` are how many keys are down and which modifiers: if they stay
+/// non-zero line after line with nothing held, a release was lost. Never which keys.
+fn report(mut m: Meter, keys: u64, modifiers: u32) needs { std.sys.Stdio } {
     if m.frames == 0 { return }
     let pixels = m.pixels / m.frames
     let draw = m.draw / m.frames
     let present = m.present / m.frames
     let wait = if m.refreshes == 0 { 0 } else { m.wait / m.refreshes }
-    std.sys.Stdio.eprintln("${m.frames} frames (${m.flipped} by page flip): $pixels pixels each, draw $draw us, present $present us, refresh $wait us")
+    std.sys.Stdio.eprintln("${m.frames} frames (${m.flipped} by page flip): $pixels pixels each, draw $draw us, present $present us, refresh $wait us, $keys keys down, modifiers $modifiers")
     m = Meter {}
 }
 
@@ -607,6 +609,8 @@ fn serve_screen(path: str, screenshot: str, seconds: u32, speeds: (u32, u32)) ->
     let clips = zeroed(16)
     loop {
         if !serve_bus(login, slot, mut visible, mut returned, mut inputs) { break }
+        // With the console elsewhere, their releases go there.
+        if !visible { let_go(mut d, keyboard) }
         if returned {
             returned = false
             user.control = false
@@ -617,10 +621,6 @@ fn serve_screen(path: str, screenshot: str, seconds: u32, speeds: (u32, u32)) ->
                 inputs[i] = Device { major: inputs[i].major, minor: inputs[i].minor, fd: inputs[i].fd, touch: Touch { units: units } }
             }
             d.seat.held = 0
-            // Ctrl and Alt were let go while another console had the keyboard.
-            for code in [KEY_LEFTCTRL, KEY_RIGHTCTRL, KEY_LEFTALT, KEY_RIGHTALT] {
-                let _ = act(mut d, keyboard, Input { kind: KEY, time: d.seat.time, first: code, second: 0 })
-            }
             let _ = show(card, output, view.pictures[view.front].fb, mode)
             view.pending = false
             everything = true
@@ -650,7 +650,7 @@ fn serve_screen(path: str, screenshot: str, seconds: u32, speeds: (u32, u32)) ->
                 meter.frames += 1
                 meter.draw += drawn - started
                 meter.present += view.since - drawn
-                if meter.frames >= METER_FRAMES { report(mut meter) }
+                if meter.frames >= METER_FRAMES { report(mut meter, d.seat.keys_down.len(), d.seat.depressed) }
             }
         }
 
@@ -692,7 +692,7 @@ fn serve_screen(path: str, screenshot: str, seconds: u32, speeds: (u32, u32)) ->
                             set_cursor(card, output, cursor_request, CURSOR_IMAGE, 0, 0, 0)
                             if had { let _ = show(card, output, get(before, 4), before + MODE_AT * 4) }
                             for c in mut d.clients { drop_client(mut c) }
-                            report(mut meter)
+                            report(mut meter, d.seat.keys_down.len(), d.seat.depressed)
                             if !screenshot.is_empty() { save(Screen { pixels: frame, width: width, height: height }, screenshot)? }
                             let _ = Bus.disconnect(login.bus)
                             return 0

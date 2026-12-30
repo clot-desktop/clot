@@ -7,6 +7,7 @@ const HIGHLIGHT: u32 = 0x191919
 
 const KEY_BACKSPACE: u32 = 0xff08
 const KEY_RETURN: u32 = 0xff0d
+const KEY_KEYPAD_ENTER: u32 = 0xff8d
 const KEY_ESCAPE: u32 = 0xff1b
 const KEY_UP: u32 = 0xff52
 const KEY_DOWN: u32 = 0xff54
@@ -200,7 +201,7 @@ fn run_menu(apps: Vec<App>, hint: str, rows: u64, accent: u32) -> u8 needs { Bar
         } else if event == EVENT_KEY {
             if value == KEY_ESCAPE {
                 Bar.close()
-            } else if value == KEY_RETURN {
+            } else if value == KEY_RETURN || value == KEY_KEYPAD_ENTER {
                 pick(apps, found, selected, mut armed)
             } else if value == KEY_UP {
                 armed = 0

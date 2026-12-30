@@ -61,10 +61,12 @@ fn apply_actions(mut clients: Vec<Client>, mut seat: Seat) {
 }
 
 /// Runs the part of the desktop a shortcut asked for, on our screen.
-fn run_asked(mut d: Desktop, socket: str) needs { std.sys.Process, std.sys.Env } {
+fn run_asked(mut d: Desktop, socket: str) needs { std.sys.Process, std.sys.Env, std.sys.Stdio } {
     if d.seat.launch.is_empty() { return }
     let part = d.seat.launch.clone()
     d.seat.launch = ""
+    // In the log, to tell a shortcut apart from a key that did something odd.
+    std.sys.Stdio.eprintln("shortcut: $part")
     let clot = std.sys.Env.var("CLOT_BIN") ?? "clot"
     let cmd = std.sys.command("sh")
     std.sys.arg(mut cmd, "-c")

@@ -43,6 +43,7 @@ const SCROLL: u32 = 3
 const KEY: u32 = 4
 const LEAVE: u32 = 5
 const SWITCH: u32 = 6
+const LET_GO: u32 = 7
 
 /// `first` and `second` mean: dx and dy or the scroll amount (24.8 fixed point), button and
 /// state, key and state, console.
@@ -287,9 +288,13 @@ fn translate(kind: u32, code: u32, value: i32, time: u32, mut touch: Touch, mut 
         return touch_report(mut touch, time, user)
     }
     if kind == EV_SYN && code == SYN_DROPPED {
-        // Events were lost, lifts maybe among them: forget the fingers, and no tap.
+        // Events were lost, releases maybe among them: forget the fingers (and no tap),
+        // and let go of the keys.
         for i in 0..touch.fingers.len() { touch.fingers[i].down = false }
         touch.pressed = true
+        user.control = false
+        user.alt = false
+        found.push(Input { kind: LET_GO, time: time })
         return found
     }
     if kind == EV_KEY && code == BTN_TOUCH {
@@ -353,34 +358,59 @@ fn act(mut d: Desktop, keyboard: u64, action: Input) -> bool needs { Xkb, std.Un
             }
         }
     } else if action.kind == KEY {
-        // Ours first (Alt+J, Alt+Q), then the focused app.
-        if !(action.second == 1 && shortcut(mut d.clients, mut d.seat, action.first)) {
-            d.seat.serial += 1
-            for c in mut d.clients {
-                if c.id == d.seat.keys.client && c.keyboard != 0 {
-                    message(mut c.out, c.keyboard, 3, [d.seat.serial, action.time, action.first, action.second])
-                }
-            }
-        }
-        // XKB codes are evdev's plus 8; 1 is down and 0 up.
-        let _ = Xkb.update_key(keyboard, action.first + 8, action.second.to_i32())
-        let depressed = Xkb.modifiers(keyboard, 1)
-        let latched = Xkb.modifiers(keyboard, 2)
-        let locked = Xkb.modifiers(keyboard, 4)
-        let group = Xkb.layout(keyboard, 128)
-        if depressed != d.seat.depressed || latched != d.seat.latched || locked != d.seat.locked || group != d.seat.group {
-            d.seat.depressed = depressed
-            d.seat.latched = latched
-            d.seat.locked = locked
-            d.seat.group = group
-            for c in mut d.clients {
-                if c.id == d.seat.keys.client && c.keyboard != 0 {
-                    message(mut c.out, c.keyboard, 4, [d.seat.serial, depressed, latched, locked, group])
-                }
+        key_input(mut d, keyboard, action.first, action.second)
+    } else if action.kind == LET_GO {
+        let_go(mut d, keyboard)
+    }
+    false
+}
+
+/// A key went down (1) or came up (0): our shortcuts first, then the focused app, then the
+/// modifiers that leaves.
+fn key_input(mut d: Desktop, keyboard: u64, code: u32, state: u32) needs { Xkb, std.Unsafe } {
+    remember_key(mut d.seat.keys_down, code, state == 1)
+    if !(state == 1 && shortcut(mut d.clients, mut d.seat, code)) {
+        d.seat.serial += 1
+        for c in mut d.clients {
+            if c.id == d.seat.keys.client && c.keyboard != 0 {
+                message(mut c.out, c.keyboard, 3, [d.seat.serial, d.seat.time, code, state])
             }
         }
     }
-    false
+    // XKB codes are evdev's plus 8.
+    let _ = Xkb.update_key(keyboard, code + 8, state.to_i32())
+    let depressed = Xkb.modifiers(keyboard, 1)
+    let latched = Xkb.modifiers(keyboard, 2)
+    let locked = Xkb.modifiers(keyboard, 4)
+    let group = Xkb.layout(keyboard, 128)
+    if depressed != d.seat.depressed || latched != d.seat.latched || locked != d.seat.locked || group != d.seat.group {
+        d.seat.depressed = depressed
+        d.seat.latched = latched
+        d.seat.locked = locked
+        d.seat.group = group
+        for c in mut d.clients {
+            if c.id == d.seat.keys.client && c.keyboard != 0 {
+                message(mut c.out, c.keyboard, 4, [d.seat.serial, depressed, latched, locked, group])
+            }
+        }
+    }
+}
+
+fn remember_key(mut down: Vec<u32>, code: u32, pressed: bool) {
+    let still: Vec<u32> = []
+    for k in down {
+        if k != code { still.push(k) }
+    }
+    if pressed { still.push(code) }
+    down = still
+}
+
+/// Lets go of every key still down, for when the releases will not come: the console was
+/// switched, or the kernel dropped events. Left down, a key repeats in its app and a
+/// modifier changes what Enter means.
+fn let_go(mut d: Desktop, keyboard: u64) needs { Xkb, std.Unsafe } {
+    let down = d.seat.keys_down.clone()
+    for code in down { key_input(mut d, keyboard, code, 0) }
 }
 
 /// Feeds events and returns what they asked for.
@@ -506,4 +536,25 @@ test "pressing the pad does not also tap" {
     assert feed(mut touch, mut user, 20, [(EV_KEY, BTN_LEFT, 1)]).len() == 1
     let _ = feed(mut touch, mut user, 60, [(EV_KEY, BTN_LEFT, 0)])
     assert feed(mut touch, mut user, 80, up(0)).is_empty()
+}
+
+test "keys still down are let go when events are dropped" {
+    provide { std.Unsafe } {
+        provide { Sys } {
+            provide { Xkb } {
+                let d = Desktop { seat: Seat { width: 960, height: 540 } }
+                let keyboard = make_keymap(mut d.seat)
+                // Left Shift, then Enter, and no release for either.
+                let _ = act(mut d, keyboard, Input { kind: KEY, time: 1, first: 42, second: 1 })
+                let _ = act(mut d, keyboard, Input { kind: KEY, time: 2, first: 28, second: 1 })
+                assert d.seat.depressed != 0 && d.seat.keys_down.len() == 2
+                let touch = Touch {}
+                let user = User {}
+                for action in translate(EV_SYN, SYN_DROPPED, 0, 3, mut touch, mut user) {
+                    let _ = act(mut d, keyboard, action)
+                }
+                assert d.seat.depressed == 0 && d.seat.keys_down.is_empty()
+            }
+        }
+    }
 }

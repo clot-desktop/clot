@@ -167,6 +167,9 @@ which produces an `EVENT_TICK`.
 - Touchpads are followed finger by finger (`ABS_MT_*`); gestures are decided at
   `SYN_REPORT`. The kernel repeats only the values that change.
 - While a button is held the pointer stays with the surface that got the press.
+- Key releases get lost: they go to the other console after a switch, and `SYN_DROPPED`
+  swallows them. Track the keys down and let go of all of them in both cases.
+- Never log which keys are typed; `wm.log` only counts the keys down.
 - `WM_CLICK="x y n"` turns the wheel, `WM_CLICK="57"` presses Super+Space (evdev codes).
 
 ## Packages for other Clot apps

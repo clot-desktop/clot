@@ -16,6 +16,10 @@ else
 fi
 socket="$XDG_RUNTIME_DIR/clot-wm"
 rm -f "$socket"
+# The session before this one is where a problem usually is: keep its logs.
+for old in "$log" "${log%.log}-pieces.log"; do
+    [ ! -f "$old" ] || mv -f "$old" "$old.old"
+done
 pids=""
 : >"${log%.log}-pieces.log"
 trap 'kill $pids 2>/dev/null || true; rm -f "$socket"' EXIT

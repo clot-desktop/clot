@@ -38,6 +38,8 @@ struct Seat {
     drag: Drag = Drag {}
     /// Buttons held down on an app: it keeps the pointer until they are all let go.
     held: u32 = 0
+    /// Keys down on the keyboard, by evdev code.
+    keys_down: Vec<u32> = []
     /// A shortcut asked for part of the desktop: the argument `clot` is run with.
     launch: str = ""
     /// Super+Shift+E asks to leave.
@@ -307,7 +309,7 @@ fn shortcut(mut clients: Vec<Client>, mut seat: Seat, key: u32) -> bool {
     if seat.depressed / 64 % 2 == 1 {
         if key == 57 {
             seat.launch = "launcher"
-        } else if key == 28 {
+        } else if key == 28 || key == 96 {
             seat.launch = "terminal"
         } else if key == 1 {
             seat.launch = "power"
@@ -649,6 +651,8 @@ test "super shortcuts ask for the parts of the desktop" {
     assert shortcut(mut clients, mut seat, 57) && seat.launch == "launcher"
     assert shortcut(mut clients, mut seat, 1) && seat.launch == "power"
     assert shortcut(mut clients, mut seat, 28) && seat.launch == "terminal"
+    seat.launch = ""
+    assert shortcut(mut clients, mut seat, 96) && seat.launch == "terminal"
     assert !shortcut(mut clients, mut seat, 30)
     seat.depressed = 65
     assert shortcut(mut clients, mut seat, 18) && seat.leaving
