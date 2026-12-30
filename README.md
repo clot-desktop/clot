@@ -37,7 +37,7 @@ the password right there. Minimized windows stay on the task bar at the bottom.
 ## Build
 
 You need [Blood](https://github.com/anomalyco/blood) 0.0.26, Clang, `wayland-client`,
-`pangocairo`, `xkbcommon`, `libsystemd`, `librsvg`, `lld`, plus `konsole` and `dolphin` for the default buttons and `wpctl` for the volume.
+`pangocairo`, `xkbcommon`, `libsystemd`, `librsvg`, `lld`, EGL, OpenGL ES and `gbm` (Mesa), plus `konsole` and `dolphin` for the default buttons and `wpctl` for the volume.
 
 ```sh
 blood test
@@ -157,8 +157,11 @@ mouse_speed = 100
 `sudo ./install.sh` also adds it to the login screen as "Clot (own window manager,
 experimental)", next to the labwc session. Its log is `~/.local/state/clot/wm.log`.
 
-It does not yet share the clipboard with the outer desktop or drag
-and drop, and apps have to draw in software.
+Apps can draw on the GPU (`linux-dmabuf`: OpenGL and Vulkan). The compositor itself composes on
+the CPU, and the GPU reads back for it what each app changed. If an app misbehaves,
+`touch ~/.config/clot/no-gpu` and log in again: everything draws in software, as before.
+
+It does not yet share the clipboard with the outer desktop or drag and drop.
 
 ```sh
 cd compositor && blood build wm.main -o wm --lto full && ./run.sh

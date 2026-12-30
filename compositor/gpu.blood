@@ -1,0 +1,247 @@
+/// The GPU reads what apps draw on it. An app hands over a buffer in graphics memory (a
+/// dmabuf), and the part it changed is read back into our own copy of the surface: composing
+/// stays on the CPU. Through GBM, EGL and OpenGL ES, on a render node, apart from the screen.
+namespace wm
+
+extern service Gl {
+    fn open(path: std.ffi.CStr, flags: i32) -> i32 = "open"
+    fn fstat(fd: i32, to: u64) -> i32 = "fstat"
+
+    fn gbm_device(fd: i32) -> u64 = "gbm_create_device"
+    fn gbm_buffer(device: u64, width: u32, height: u32, format: u32, flags: u32) -> u64 = "gbm_bo_create"
+    fn gbm_fd(buffer: u64) -> i32 = "gbm_bo_get_fd"
+    fn gbm_stride(buffer: u64) -> u32 = "gbm_bo_get_stride"
+    fn gbm_modifier(buffer: u64) -> u64 = "gbm_bo_get_modifier"
+    fn gbm_free(buffer: u64) = "gbm_bo_destroy"
+
+    fn display(platform: u32, native: u64, attribs: u64) -> u64 = "eglGetPlatformDisplay"
+    fn initialize(display: u64, mut major: i32, mut minor: i32) -> u32 = "eglInitialize"
+    fn bind_api(api: u32) -> u32 = "eglBindAPI"
+    fn context(display: u64, config: u64, share: u64, attribs: u64) -> u64 = "eglCreateContext"
+    fn make_current(display: u64, draw: u64, read: u64, context: u64) -> u32 = "eglMakeCurrent"
+    fn create_image(display: u64, context: u64, target: u32, buffer: u64, attribs: u64) -> u64 = "eglCreateImage"
+    fn destroy_image(display: u64, image: u64) -> u32 = "eglDestroyImage"
+    fn proc(name: std.ffi.CStr) -> u64 = "eglGetProcAddress"
+
+    fn gen_textures(n: i32, mut name: u32) = "glGenTextures"
+    fn bind_texture(target: u32, name: u32) = "glBindTexture"
+    fn delete_textures(n: i32, mut name: u32) = "glDeleteTextures"
+    fn gen_framebuffers(n: i32, mut name: u32) = "glGenFramebuffers"
+    fn bind_framebuffer(target: u32, name: u32) = "glBindFramebuffer"
+    fn delete_framebuffers(n: i32, mut name: u32) = "glDeleteFramebuffers"
+    fn attach(target: u32, attachment: u32, texture_target: u32, texture: u32, level: i32) = "glFramebufferTexture2D"
+    fn framebuffer_status(target: u32) -> u32 = "glCheckFramebufferStatus"
+    fn clear_color(r: f32, g: f32, b: f32, a: f32) = "glClearColor"
+    fn clear(mask: u32) = "glClear"
+    fn pixel_store(name: u32, value: i32) = "glPixelStorei"
+    fn read_pixels(x: i32, y: i32, width: i32, height: i32, format: u32, kind: u32, to: u64) = "glReadPixels"
+    fn gl_error() -> u32 = "glGetError"
+
+    // Extensions, reached through the address `eglGetProcAddress` gives.
+    @indirect fn image_target(function: u64, target: u32, image: u64)
+    @indirect fn query_modifiers(function: u64, display: u64, format: u32, max: i32, modifiers: u64, external: u64, count: u64) -> u32
+}
+
+const EGL_NONE: u64 = 0x3038
+const GL_TEXTURE_2D: u32 = 0x0DE1
+const GL_FRAMEBUFFER: u32 = 0x8D40
+
+/// The pixel formats we take: the two of shared memory, as DRM names them.
+const XRGB8888: u32 = 0x34325258
+const ARGB8888: u32 = 0x34325241
+/// The layout of a buffer whose app did not say.
+const NO_MODIFIER: u64 = 0x00ffffffffffffff
+/// How many layouts of one format are worth announcing.
+const MAX_MODIFIERS: u64 = 64
+const MAX_PLANES: u64 = 4
+
+/// One memory plane of a buffer an app is putting together.
+@derive(Copy)
+struct Plane { fd: i32, index: u32, offset: u32, stride: u32, modifier: u64 }
+
+/// Everything about the GPU. `display` is 0 without one.
+@derive(Copy)
+struct Gpu {
+    display: u64 = 0
+    image_target: u64 = 0
+    /// The render node's device number, for apps to draw on the same one.
+    device: u64 = 0
+    /// The formats and layouts we take, as the protocol's table: 16 bytes each.
+    table: u64 = 0
+    entries: u32 = 0
+    table_fd: i32 = -1
+    /// Room for the attributes of an image.
+    attribs: u64 = 0
+}
+
+/// What the GPU knows a buffer by.
+@derive(Copy)
+struct Image { handle: u64, texture: u32, framebuffer: u32 }
+
+/// Opens the render node, and tries the whole path once: an empty `Gpu` if any of it fails.
+fn open_gpu() -> Gpu needs { Sys, Gl, std.Unsafe } {
+    let fd = Gl.open(c"/dev/dri/renderD128", 0x80002)
+    if fd < 0 { fd = Gl.open(c"/dev/dri/renderD129", 0x80002) }
+    if fd < 0 { return Gpu {} }
+    let device = Gl.gbm_device(fd)
+    if device == 0 { return Gpu {} }
+    // EGL_PLATFORM_GBM
+    let display = Gl.display(0x31D7, device, 0)
+    let major: i32 = 0
+    let minor: i32 = 0
+    if display == 0 || Gl.initialize(display, mut major, mut minor) == 0 { return Gpu {} }
+    // OpenGL ES 3, with no window: we only read.
+    let _ = Gl.bind_api(0x30A0)
+    let room = Sys.malloc(64 * 8)
+    // EGL_CONTEXT_MAJOR_VERSION 3 and the end, as 32-bit numbers.
+    write_word(room, 0, 0x3098)
+    write_word(room, 1, 3)
+    write_word(room, 2, 0x3038)
+    let context = Gl.context(display, 0, 0, room)
+    if context == 0 || Gl.make_current(display, 0, 0, context) == 0 { return Gpu {} }
+    let image_target = Gl.proc(c"glEGLImageTargetTexture2DOES")
+    let query = Gl.proc(c"eglQueryDmaBufModifiersEXT")
+    if image_target == 0 || query == 0 { return Gpu {} }
+
+    let gpu = Gpu { display: display, image_target: image_target, attribs: room }
+    if !try_it(gpu, device) { return Gpu {} }
+
+    // struct stat: the device number is at byte 40.
+    let status = Sys.malloc(144)
+    if Gl.fstat(fd, status) != 0 { return Gpu {} }
+    gpu.device = std.ffi.MutPtr.from_raw<u64>(status).read_at(5)
+
+    // The layouts the GPU can read each format in.
+    gpu.table = Sys.malloc(2 * MAX_MODIFIERS * 16)
+    let found = Sys.malloc(MAX_MODIFIERS * 8)
+    let external = Sys.malloc(MAX_MODIFIERS * 4)
+    let count = Sys.malloc(4)
+    let formats: [u32; 2] = [ARGB8888, XRGB8888]
+    for format in formats {
+        write_word(count, 0, 0)
+        if Gl.query_modifiers(query, display, format, MAX_MODIFIERS.to_i32(), found, external, count) == 0 { continue }
+        for i in 0..read_word(count, 0).to_u64() {
+            // One only usable as an outside texture cannot be read from.
+            if read_word(external, i) != 0 { continue }
+            let entry = gpu.table + gpu.entries.to_u64() * 16
+            write_word(entry, 0, format)
+            write_word(entry, 1, 0)
+            let modifier = std.ffi.MutPtr.from_raw<u64>(found).read_at(i)
+            std.ffi.MutPtr.from_raw<u64>(entry).write_at(1, modifier)
+            gpu.entries += 1
+        }
+    }
+    if gpu.entries == 0 { return Gpu {} }
+    let size = gpu.entries.to_u64() * 16
+    let file = Sys.memfd_create(c"clot-formats", 1)
+    if file < 0 || Sys.ftruncate(file, size.to_i64()) != 0 { return Gpu {} }
+    let at = Sys.mmap(0, size, 3, 1, file, 0)
+    if at == FAILED { return Gpu {} }
+    let _ = Sys.copy(at, gpu.table, size)
+    let _ = Sys.munmap(at, size)
+    gpu.table_fd = file
+    gpu
+}
+
+/// Draws into a small buffer of our own and reads it back the way an app's will be.
+fn try_it(gpu: Gpu, device: u64) -> bool needs { Sys, Gl, std.Unsafe } {
+    let buffer = Gl.gbm_buffer(device, 64, 64, XRGB8888, 4)
+    if buffer == 0 { return false }
+    let fd = Gl.gbm_fd(buffer)
+    let plane = Plane { fd: fd, index: 0, offset: 0, stride: Gl.gbm_stride(buffer), modifier: Gl.gbm_modifier(buffer) }
+    let made = import_image(gpu, 64, 64, XRGB8888, [plane])
+    let _ = Sys.close(fd)
+    let right = false
+    if made is .Some(image) {
+        Gl.bind_framebuffer(GL_FRAMEBUFFER, image.framebuffer)
+        Gl.clear_color(1.0, 0.0, 0.0, 1.0)
+        // GL_COLOR_BUFFER_BIT
+        Gl.clear(0x4000)
+        let pixels = Sys.malloc(64 * 64 * 4)
+        read_image(gpu, image, Area { x: 0, y: 0, width: 64, height: 64 }, pixels, 64)
+        right = Gl.gl_error() == 0 && read_word(pixels, 64 * 64 - 1) == 0xffff0000
+        release_image(gpu, image)
+    }
+    Gl.gbm_free(buffer)
+    right
+}
+
+/// Makes a buffer of an app readable. `.None` if the GPU will not have it.
+fn import_image(gpu: Gpu, width: u32, height: u32, format: u32, planes: [Plane]) -> Option<Image> needs { Gl, std.Unsafe } {
+    if gpu.display == 0 || planes.len() == 0 || planes.len() > MAX_PLANES { return .None }
+    if width == 0 || height == 0 || width > 16384 || height > 16384 { return .None }
+    if format != XRGB8888 && format != ARGB8888 { return .None }
+    let list = std.ffi.MutPtr.from_raw<u64>(gpu.attribs)
+    // EGL_WIDTH, EGL_HEIGHT and EGL_LINUX_DRM_FOURCC_EXT
+    let head: [u64; 6] = [0x3057, width.to_u64(), 0x3056, height.to_u64(), 0x3271, format.to_u64()]
+    for i in 0..6 { list.write_at(i, head[i]) }
+    let at: u64 = 6
+    // Per plane: the names of its descriptor, offset, pitch, and the layout's two halves.
+    let names: [u64; 20] = [
+        0x3272, 0x3273, 0x3274, 0x3443, 0x3444
+        0x3275, 0x3276, 0x3277, 0x3445, 0x3446
+        0x3278, 0x3279, 0x327A, 0x3447, 0x3448
+        0x3440, 0x3441, 0x3442, 0x3449, 0x344A
+    ]
+    for n in 0..planes.len() {
+        // The planes must be 0, 1, 2..., in whatever order they came.
+        let which: u64 = MAX_PLANES
+        for i in 0..planes.len() {
+            if planes[i].index.to_u64() == n { which = i }
+        }
+        if which == MAX_PLANES { return .None }
+        let plane = planes[which]
+        let base = n * 5
+        let pairs: [u64; 6] = [names[base], plane.fd.to_u64(), names[base + 1], plane.offset.to_u64(), names[base + 2], plane.stride.to_u64()]
+        for i in 0..6 { list.write_at(at + i, pairs[i]) }
+        at += 6
+        if plane.modifier != NO_MODIFIER {
+            let layout: [u64; 4] = [names[base + 3], plane.modifier % 0x100000000, names[base + 4], plane.modifier / 0x100000000]
+            for i in 0..4 { list.write_at(at + i, layout[i]) }
+            at += 4
+        }
+    }
+    list.write_at(at, EGL_NONE)
+    // EGL_LINUX_DMA_BUF_EXT
+    let handle = Gl.create_image(gpu.display, 0, 0x3270, 0, gpu.attribs)
+    if handle == 0 { return .None }
+    let texture: u32 = 0
+    let framebuffer: u32 = 0
+    Gl.gen_textures(1, mut texture)
+    Gl.bind_texture(GL_TEXTURE_2D, texture)
+    Gl.image_target(gpu.image_target, GL_TEXTURE_2D, handle)
+    Gl.gen_framebuffers(1, mut framebuffer)
+    Gl.bind_framebuffer(GL_FRAMEBUFFER, framebuffer)
+    // GL_COLOR_ATTACHMENT0
+    Gl.attach(GL_FRAMEBUFFER, 0x8CE0, GL_TEXTURE_2D, texture, 0)
+    let image = Image { handle: handle, texture: texture, framebuffer: framebuffer }
+    // GL_FRAMEBUFFER_COMPLETE
+    if Gl.framebuffer_status(GL_FRAMEBUFFER) != 0x8CD5 || Gl.gl_error() != 0 {
+        release_image(gpu, image)
+        return .None
+    }
+    .Some(image)
+}
+
+fn release_image(gpu: Gpu, image: Image) needs { Gl } {
+    let framebuffer = image.framebuffer
+    let texture = image.texture
+    Gl.delete_framebuffers(1, mut framebuffer)
+    Gl.delete_textures(1, mut texture)
+    let _ = Gl.destroy_image(gpu.display, image.handle)
+}
+
+/// Copies `part` of the buffer to the same place of the picture at `to`, `row` pixels wide.
+/// It waits for the app's drawing to be done.
+///
+/// The image is bound again each time: otherwise the GPU may answer with what it saw the
+/// first time, and an app that reuses one buffer (Firefox) looks frozen.
+fn read_image(gpu: Gpu, image: Image, part: Area, to: u64, row: u32) needs { Gl, std.Unsafe } {
+    Gl.bind_texture(GL_TEXTURE_2D, image.texture)
+    Gl.image_target(gpu.image_target, GL_TEXTURE_2D, image.handle)
+    Gl.bind_framebuffer(GL_FRAMEBUFFER, image.framebuffer)
+    // GL_PACK_ROW_LENGTH
+    Gl.pixel_store(0x0D02, row.to_i32())
+    // GL_BGRA_EXT and GL_UNSIGNED_BYTE: the order we compose in.
+    Gl.read_pixels(part.x.to_i32(), part.y.to_i32(), part.width.to_i32(), part.height.to_i32(), 0x80E1, 0x1401, to + (part.y * row + part.x).to_u64() * 4)
+}

@@ -33,7 +33,7 @@ fn host_events(mut host: Host, from_host: Scratch) -> bool needs { Sys, std.Unsa
 }
 
 /// Reads and handles the requests of one client.
-fn serve_client(mut c: Client, mut seat: Seat, s: Scratch) needs { Sys, std.Unsafe } {
+fn serve_client(mut c: Client, mut seat: Seat, s: Scratch) needs { Sys, Gl, std.Unsafe } {
     if !receive(c.fd, s, mut c.words, mut c.fds) {
         c.alive = false
         return
@@ -156,6 +156,7 @@ struct Desktop {
     /// Room for the time, and when frame callbacks last went out.
     clock: u64 = 0
     last_frames: u64 = 0
+    gpu: Gpu = Gpu {}
 }
 
 /// Acts on what clients and the user did: actions, focus and sizes. True if the picture
@@ -215,7 +216,7 @@ fn deliver(mut d: Desktop) needs { Sys, std.Unsafe } {
 
 /// Serves whoever has something: `watched` and `ready` are the listening socket followed by
 /// the clients. True if anything happened.
-fn serve_ready(mut d: Desktop, listen_fd: i32, watched: [i32], ready: Vec<bool>, first: u64, s: Scratch) -> bool needs { Sys, std.Unsafe } {
+fn serve_ready(mut d: Desktop, listen_fd: i32, watched: [i32], ready: Vec<bool>, first: u64, s: Scratch) -> bool needs { Sys, Gl, std.Unsafe } {
     let changed = false
     for i in (first + 1)..watched.len() {
         if !ready[i] { continue }
@@ -227,7 +228,7 @@ fn serve_ready(mut d: Desktop, listen_fd: i32, watched: [i32], ready: Vec<bool>,
     if ready[first] {
         let fd = Sys.accept4(listen_fd, 0, 0, 0)
         if fd >= 0 && d.clients.len() < MAX_CLIENTS {
-            let c = Client { id: d.next_id, fd: fd, out: std.bytes.Bytes.new() }
+            let c = Client { id: d.next_id, fd: fd, out: std.bytes.Bytes.new(), gpu: d.gpu }
             c.kinds.insert(DISPLAY, DISPLAY)
             d.clients.push(move c)
             d.next_id += 1
@@ -239,7 +240,7 @@ fn serve_ready(mut d: Desktop, listen_fd: i32, watched: [i32], ready: Vec<bool>,
 }
 
 /// Forgets the clients that left. True if there was one.
-fn reap(mut d: Desktop) -> bool needs { Sys } {
+fn reap(mut d: Desktop) -> bool needs { Sys, Gl } {
     let gone = false
     let kept: Vec<Client> = []
     for c in move std.mem.take(mut d.clients) {
@@ -255,7 +256,7 @@ fn reap(mut d: Desktop) -> bool needs { Sys } {
     gone
 }
 
-fn serve(host_path: str, path: str, screenshot: str, click: str, debug: bool) needs { Sys, std.Unsafe, std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process  } fails { std.sys.IoError, std.os.Errno } {
+fn serve(host_path: str, path: str, screenshot: str, click: str, debug: bool) needs { Sys, Gl, std.Unsafe, std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process  } fails { std.sys.IoError, std.os.Errno } {
     let desktop = std.os.unix_connect(host_path)?
     defer std.os.close_quiet(move desktop)
     let host = Host { fd: desktop.borrow().raw_fd(), out: std.bytes.Bytes.new(), width: START_WIDTH, height: START_HEIGHT }
@@ -272,7 +273,7 @@ fn serve(host_path: str, path: str, screenshot: str, click: str, debug: bool) ne
 
     let set = Sys.malloc((MAX_CLIENTS + 2) * 8)
     let from_client = scratch()
-    let d = Desktop { seat: Seat { width: START_WIDTH, height: START_HEIGHT }, placements: load_placements() }
+    let d = Desktop { seat: Seat { width: START_WIDTH, height: START_HEIGHT }, placements: load_placements(), gpu: chosen_gpu() }
     let changed = true
     let frames: u64 = 0
     // The last frame, kept so that only what changes is drawn again. Room for the biggest
@@ -386,19 +387,35 @@ fn host_socket() -> Option<str> needs { std.sys.Env } {
     .Some(std.path.join(dir, display))
 }
 
+/// The GPU, unless there is none that works or `CLOT_NO_GPU` is set.
+fn chosen_gpu() -> Gpu needs { Sys, Gl, std.Unsafe, std.sys.Env, std.sys.Stdio } {
+    let gpu = if std.sys.Env.var("CLOT_NO_GPU").is_some() { Gpu {} } else { open_gpu() }
+    if gpu.display == 0 {
+        std.sys.Stdio.eprintln("gpu: not used, apps draw in software")
+    } else {
+        std.sys.Stdio.eprintln("gpu: apps may draw on it, ${gpu.entries} buffer layouts")
+    }
+    gpu
+}
+
 /// Usage: wm SOCKET_PATH [SCREENSHOT_PATH], inside a running desktop, or
-/// wm --screen SOCKET_PATH [SCREENSHOT_PATH], from a text console, or wm --bench.
+/// wm --screen SOCKET_PATH [SCREENSHOT_PATH], from a text console, or wm --bench. wm --gpu
+/// answers whether apps may draw on the GPU.
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         provide { std.os.Libc } {
             provide { std.Unsafe } {
                 provide { Sys } {
+                    provide { Gl } {
                     provide { Bus } {
                         provide { Xkb } {
                             let args = std.os.args()
                             let own = args.len() > 0 && args[0] == "--screen"
                             let at: u64 = if own { 1 } else { 0 }
                             if args.len() <= at { return 2 }
+                            if args[0] == "--gpu" {
+                                return if chosen_gpu().display != 0 { 0 } else { 1 }
+                            }
                             if args[0] == "--bench" {
                                 bench()
                                 return 0
@@ -421,5 +438,5 @@ pub fn main() -> u8 {
                 }
             }
         }
-    }
+    }    }
 }

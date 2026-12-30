@@ -17,8 +17,8 @@ done
 export WAYLAND_DISPLAY="$dir/wayland-0"
 # Apps opened from inside must not fall back to the outer desktop.
 export QT_QPA_PLATFORM=wayland
-# We only take shared memory buffers, so GTK must draw in software.
-export GSK_RENDERER=cairo GDK_DISABLE=vulkan,gl
+# Without a GPU we only take shared memory, so GTK must draw in software.
+"$here/wm" --gpu >/dev/null 2>&1 || export GSK_RENDERER=cairo GDK_DISABLE=vulkan,gl
 unset DISPLAY
 for piece in wallpaper "" dock "$@"; do
     "$clot" $piece &

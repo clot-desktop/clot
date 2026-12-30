@@ -169,6 +169,20 @@ which produces an `EVENT_TICK`.
   drawing with holes or transparency, `cover_of` must know, or old pixels stay. A test
   compares it with painting everything.
 
+## GPU
+
+- `compositor/gpu.blood` calls GBM, EGL and OpenGL ES straight from Blood, on a render node.
+  Extension functions come from `eglGetProcAddress` and are called through `@indirect`.
+- Apps hand over `linux-dmabuf` buffers, and only their damaged part is read back into
+  `sf.pixels` (3.4 ms for 1920x1080 on an Alder Lake iGPU). Composing did not change.
+  Do not map a dmabuf to read it: it is tiled and uncached.
+- Bind the `EGLImage` to its texture again before every read, or the GPU returns what it saw
+  the first time. One screenshot will not show it: scroll or click, then look.
+- Mesa needs version 4 of the protocol with a feedback object, or it falls back to software.
+- It can be tried without a screen: the nested compositor uses the real GPU even inside a
+  virtual KWin. `WAYLAND_DEBUG=1` on the app shows whether it sends `create_immed` or
+  `wl_shm` pools. `wm --gpu` answers whether the GPU is usable; `CLOT_NO_GPU=1` turns it off.
+
 ## Text and animation
 
 - `compositor/font.blood` is Noto Sans (SIL OFL) pre-rendered to coverage values by a small

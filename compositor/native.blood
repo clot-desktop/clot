@@ -506,7 +506,7 @@ fn make_keymap(mut seat: Seat) -> u64 needs { Sys, Xkb, std.Unsafe } {
     Xkb.state(keymap)
 }
 
-fn serve_screen(path: str, screenshot: str, seconds: u32, speeds: (u32, u32)) -> u8 needs { Sys, Bus, Xkb, std.Unsafe, std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process  } fails { std.sys.IoError, std.os.Errno } {
+fn serve_screen(path: str, screenshot: str, seconds: u32, speeds: (u32, u32)) -> u8 needs { Sys, Gl, Bus, Xkb, std.Unsafe, std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process  } fails { std.sys.IoError, std.os.Errno } {
     if seconds > 0 { let _ = Sys.alarm(seconds) }
     let .Some(login) = connect() else { return 1 }
     let card: i32 = -1
@@ -556,7 +556,7 @@ fn serve_screen(path: str, screenshot: str, seconds: u32, speeds: (u32, u32)) ->
     let view = View { pictures: pictures }
     // Composed here first, so the screen never shows a half drawn frame.
     let frame = Sys.malloc(width.to_u64() * height.to_u64() * 4)
-    let d = Desktop { seat: Seat { width: width, height: height, x: width * 128, y: height * 128 }, placements: load_placements() }
+    let d = Desktop { seat: Seat { width: width, height: height, x: width * 128, y: height * 128 }, placements: load_placements(), gpu: chosen_gpu() }
     let keyboard = make_keymap(mut d.seat)
     if keyboard == 0 {
         std.sys.Stdio.eprintln("could not build the keymap")

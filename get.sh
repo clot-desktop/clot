@@ -19,7 +19,7 @@ main() {
     (: </dev/tty) 2>/dev/null || die "run it from a terminal"
 
     say "Installing dependencies"
-    sudo pacman -S --needed git curl clang pkgconf wayland cairo pango lld libxkbcommon systemd-libs librsvg labwc xdg-desktop-portal xdg-desktop-portal-gtk </dev/tty
+    sudo pacman -S --needed git curl clang pkgconf wayland cairo pango lld mesa libglvnd libxkbcommon systemd-libs librsvg labwc xdg-desktop-portal xdg-desktop-portal-gtk </dev/tty
 
     PATH="$HOME/.blood/bin:$PATH"
     if ! command -v blood >/dev/null; then

@@ -29,11 +29,14 @@ const TASK: u32 = 25
 const DATA_SOURCE: u32 = 26
 const DATA_DEVICE: u32 = 27
 const OFFER: u32 = 28
+const DMABUF: u32 = 29
+const BUFFER_PARAMS: u32 = 30
+const DMABUF_FEEDBACK: u32 = 31
 const POINTER: u32 = 32
 const KEYBOARD: u32 = 33
 
 /// What we advertise; a global's name is its position here, from 1.
-const GLOBALS: [(str, u32, u32); 10] = [
+const GLOBALS: [(str, u32, u32); 11] = [
     ("wl_compositor", 4, COMPOSITOR)
     ("wl_shm", 1, SHM)
     ("zwlr_layer_shell_v1", 1, LAYER_SHELL)
@@ -44,14 +47,17 @@ const GLOBALS: [(str, u32, u32); 10] = [
     ("zxdg_decoration_manager_v1", 1, DECORATIONS)
     ("wl_data_device_manager", 1, DATA_MANAGER)
     ("zwlr_foreign_toplevel_manager_v1", 1, TASK_MANAGER)
+    // Only with a GPU.
+    ("zwp_linux_dmabuf_v1", 4, DMABUF)
 ]
 
 /// Shared memory of a client. It is unmapped once the pool and its buffers are all gone.
 @derive(Copy)
 struct Pool { fd: i32, address: u64, size: u64, buffers: u32, destroyed: bool }
 
+/// In a pool of shared memory, or in graphics memory, when `image` is not 0.
 @derive(Copy)
-struct Buffer { pool: u32, offset: u32, width: u32, height: u32, stride: u32 }
+struct Buffer { pool: u32, offset: u32, width: u32, height: u32, stride: u32, image: u64 = 0, texture: u32 = 0, framebuffer: u32 = 0 }
 
 struct Client {
     id: u32
@@ -61,6 +67,9 @@ struct Client {
     kinds: Map<u32, u32> = Map.new()
     pools: Map<u32, Pool> = Map.new()
     buffers: Map<u32, Buffer> = Map.new()
+    gpu: Gpu = Gpu {}
+    /// Buffers in graphics memory being put together.
+    planes: Map<u32, Vec<Plane>> = Map.new()
     words: Vec<u32> = []
     fds: Vec<i32> = []
     surfaces: Vec<Surface> = []
@@ -131,7 +140,15 @@ fn send_frames(mut c: Client, time: u32) {
 }
 
 /// Releases everything a client that left was holding.
-fn drop_client(mut c: Client) needs { Sys } {
+fn drop_client(mut c: Client) needs { Sys, Gl } {
+    for id in c.buffers.keys_view() {
+        if c.buffers.lookup(id) is .Some(b) {
+            if b.image != 0 { release_image(c.gpu, image_of(b)) }
+        }
+    }
+    let unfinished: Vec<u32> = []
+    for id in c.planes.keys_view() { unfinished.push(id) }
+    for id in unfinished { drop_planes(mut c, id) }
     for pool in c.pools.keys_view() {
         if c.pools.lookup(pool) is .Some(p) {
             let _ = Sys.munmap(p.address, p.size)
@@ -144,6 +161,20 @@ fn drop_client(mut c: Client) needs { Sys } {
     let _ = Sys.close(c.fd)
 }
 
+fn image_of(b: Buffer) -> Image {
+    Image { handle: b.image, texture: b.texture, framebuffer: b.framebuffer }
+}
+
+/// The oldest descriptor the client sent, or -1.
+fn take_fd(mut c: Client) -> i32 {
+    if c.fds.is_empty() { return -1 }
+    let fd = c.fds[0]
+    let rest: Vec<i32> = []
+    for i in 1..c.fds.len() { rest.push(c.fds[i]) }
+    c.fds = rest
+    fd
+}
+
 fn without(ids: [u32], gone: u32) -> Vec<u32> {
     let kept: Vec<u32> = []
     for id in ids {
@@ -153,7 +184,7 @@ fn without(ids: [u32], gone: u32) -> Vec<u32> {
 }
 
 /// Handles one request.
-fn request(mut c: Client, mut seat: Seat, s: Scratch, m: Message) needs { Sys, std.Unsafe } {
+fn request(mut c: Client, mut seat: Seat, s: Scratch, m: Message) needs { Sys, Gl, std.Unsafe } {
     let kind = c.kinds.lookup(m.object) ?? 0
     let a = m.args.view_of()
     if kind == DISPLAY && m.opcode == 0 {
@@ -162,6 +193,7 @@ fn request(mut c: Client, mut seat: Seat, s: Scratch, m: Message) needs { Sys, s
     } else if kind == DISPLAY && m.opcode == 1 {
         c.kinds.insert(a[0], REGISTRY)
         for i in 0..GLOBALS.len() {
+            if GLOBALS[i].2 == DMABUF && c.gpu.display == 0 { continue }
             global(mut c.out, a[0], i.to_u32() + 1, GLOBALS[i].0, GLOBALS[i].1)
         }
     } else if kind == REGISTRY && m.opcode == 0 {
@@ -306,11 +338,8 @@ fn request(mut c: Client, mut seat: Seat, s: Scratch, m: Message) needs { Sys, s
             }
         }
     } else if kind == SHM && m.opcode == 0 {
-        if c.fds.is_empty() { return }
-        let fd = c.fds[0]
-        let rest: Vec<i32> = []
-        for i in 1..c.fds.len() { rest.push(c.fds[i]) }
-        c.fds = rest
+        let fd = take_fd(mut c)
+        if fd < 0 { return }
         let address = Sys.mmap(0, a[1].to_u64(), 1, 1, fd, 0)
         c.kinds.insert(a[0], POOL)
         if address != FAILED {
@@ -337,9 +366,24 @@ fn request(mut c: Client, mut seat: Seat, s: Scratch, m: Message) needs { Sys, s
         forget(mut c, m.object)
     } else if kind == BUFFER && m.opcode == 0 {
         if c.buffers.remove(m.object) is .Some(buffer) {
-            change_pool(mut c, buffer.pool, 0, 1, false)
-            release_pool(mut c, buffer.pool)
+            if buffer.image != 0 {
+                release_image(c.gpu, image_of(buffer))
+            } else {
+                change_pool(mut c, buffer.pool, 0, 1, false)
+                release_pool(mut c, buffer.pool)
+            }
         }
+        // The ids we chose are not given back.
+        if m.object >= 0xff000000 {
+            let _ = c.kinds.remove(m.object)
+        } else {
+            forget(mut c, m.object)
+        }
+    } else if kind == DMABUF {
+        dmabuf_request(mut c, m.object, m.opcode, a, s)
+    } else if kind == BUFFER_PARAMS {
+        params_request(mut c, m.object, m.opcode, a)
+    } else if kind == DMABUF_FEEDBACK && m.opcode == 0 {
         forget(mut c, m.object)
     } else if kind == SURFACE && m.opcode == 0 {
         let kept: Vec<Surface> = []
@@ -361,7 +405,7 @@ fn request(mut c: Client, mut seat: Seat, s: Scratch, m: Message) needs { Sys, s
             } else if m.opcode == 3 {
                 sf.frames.push(a[0])
             } else if m.opcode == 6 {
-                commit(mut sf, mut c.out, c.buffers, c.pools, seat.width, seat.height)
+                commit(mut sf, mut c.out, c.gpu, c.buffers, c.pools, seat.width, seat.height)
             }
         }
     }
@@ -385,6 +429,8 @@ fn bound(mut c: Client, seat: Seat, kind: u32, id: u32, version: u32) needs { st
         // ARGB8888 and XRGB8888.
         message(mut c.out, id, 0, [0])
         message(mut c.out, id, 0, [1])
+    } else if kind == DMABUF {
+        dmabuf_bound(mut c, id, version)
     } else if kind == TASK_MANAGER {
         c.manager = id
     } else if kind == OUTPUT {
@@ -479,13 +525,16 @@ fn layer_request(mut sf: Surface, opcode: u32, a: [u32]) {
 }
 
 /// `wl_surface.commit`: takes the new pixels, then tells the client its size if it changed.
-fn commit(mut sf: Surface, mut out: std.bytes.Bytes, buffers: Map<u32, Buffer>, pools: Map<u32, Pool>, screen_width: u32, screen_height: u32) needs { Sys, std.Unsafe } {
+fn commit(mut sf: Surface, mut out: std.bytes.Bytes, gpu: Gpu, buffers: Map<u32, Buffer>, pools: Map<u32, Pool>, screen_width: u32, screen_height: u32) needs { Sys, Gl, std.Unsafe } {
     if sf.has_attach {
         sf.has_attach = false
         if sf.attached == 0 {
             sf.mapped = false
         } else if buffers.lookup(sf.attached) is .Some(buffer) {
-            if pools.lookup(buffer.pool) is .Some(pool) {
+            if buffer.image != 0 {
+                read_pixels_of(mut sf, gpu, image_of(buffer), buffer)
+                sf.mapped = true
+            } else if pools.lookup(buffer.pool) is .Some(pool) {
                 copy_pixels(mut sf, pool.address, buffer)
                 sf.mapped = true
             }
@@ -515,9 +564,9 @@ fn damaged(a: [u32]) -> Area {
     Area { x: x, y: y, width: min(a[2], 8192), height: min(a[3], 8192) }
 }
 
-/// Brings our copy of the surface up to date: only the damaged part when the size is the
-/// same, everything when it is not or the app did not say.
-fn copy_pixels(mut sf: Surface, source: u64, buffer: Buffer) needs { Sys, std.Unsafe } {
+/// Makes our copy of the surface the buffer's size and says which part of it to take: the
+/// damaged one when the size is the same, everything when it is not or the app did not say.
+fn make_room(mut sf: Surface, buffer: Buffer) -> Area {
     // No window is bigger than the largest screen we accept.
     let width = min(buffer.width, 3840)
     let height = min(buffer.height, 2160)
@@ -535,19 +584,37 @@ fn copy_pixels(mut sf: Surface, source: u64, buffer: Buffer) needs { Sys, std.Un
         sf.width = width
         sf.height = height
     }
+    part
+}
+
+/// Brings our copy of the surface up to date from shared memory.
+fn copy_pixels(mut sf: Surface, source: u64, buffer: Buffer) needs { Sys, std.Unsafe } {
+    let part = make_room(mut sf, buffer)
     if part.width == 0 || part.height == 0 { return }
     let start = source + buffer.offset.to_u64()
     let to = Sys.address_of(mut sf.pixels.view_of_mut(), 0)
     for y in part.y..(part.y + part.height) {
         let from = start + y.to_u64() * buffer.stride.to_u64() + part.x.to_u64() * 4
-        let _ = Sys.copy(to + (y * width + part.x).to_u64() * 4, from, part.width.to_u64() * 4)
+        let _ = Sys.copy(to + (y * sf.width + part.x).to_u64() * 4, from, part.width.to_u64() * 4)
     }
-    // Only bars and menus are asked whether something shows through them.
+    look_through(mut sf, part)
+}
+
+/// The same from graphics memory, which the GPU reads for us.
+fn read_pixels_of(mut sf: Surface, gpu: Gpu, image: Image, buffer: Buffer) needs { Sys, Gl, std.Unsafe } {
+    let part = make_room(mut sf, buffer)
+    if part.width == 0 || part.height == 0 { return }
+    read_image(gpu, image, part, Sys.address_of(mut sf.pixels.view_of_mut(), 0), sf.width)
+    look_through(mut sf, part)
+}
+
+/// Notes whether something shows through the part just taken. Only bars and menus are asked.
+fn look_through(mut sf: Surface, part: Area) {
     if sf.role == 0 { return }
-    let clear = has_clear(sf.pixels, width, part)
+    let clear = has_clear(sf.pixels, sf.width, part)
     if clear {
         sf.see_through = true
-    } else if part.width == width && part.height == height {
+    } else if part.width == sf.width && part.height == sf.height {
         sf.see_through = false
     }
 }

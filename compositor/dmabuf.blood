@@ -1,0 +1,113 @@
+/// The `zwp_linux_dmabuf_v1` protocol: how an app hands us a buffer in graphics memory.
+namespace wm
+
+/// Announces what we take. Version 4 asks for it with a feedback object; before that it is
+/// said on binding.
+fn dmabuf_bound(mut c: Client, id: u32, version: u32) needs { std.Unsafe } {
+    if version >= 4 { return }
+    for i in 0..c.gpu.entries.to_u64() {
+        let entry = c.gpu.table + i * 16
+        let format = read_word(entry, 0)
+        if version == 3 {
+            // modifier(format, high, low)
+            message(mut c.out, id, 1, [format, read_word(entry, 3), read_word(entry, 2)])
+        } else if i == 0 || read_word(c.gpu.table + (i - 1) * 16, 0) != format {
+            message(mut c.out, id, 0, [format])
+        }
+    }
+}
+
+/// Says which GPU to draw on and which formats to use.
+fn send_feedback(mut c: Client, id: u32, s: Scratch) needs { Sys, std.Unsafe } {
+    // The table goes as a descriptor, after everything already waiting to leave.
+    flush_client(mut c)
+    let size = c.gpu.entries * 16
+    // format_table(fd, size)
+    let words: [u32; 3] = [id, 12 * 65536 + 1, size]
+    if !send_with_fd(c.fd, s, words, c.gpu.table_fd) {
+        c.alive = false
+        return
+    }
+    // An array is its length in bytes, then its words.
+    let device: [u32; 3] = [8, (c.gpu.device % 0x100000000).to_u32(), (c.gpu.device / 0x100000000).to_u32()]
+    // main_device, then one tranche: its device, no flags, every entry of the table.
+    message(mut c.out, id, 2, device)
+    message(mut c.out, id, 4, device)
+    message(mut c.out, id, 6, [0])
+    let indices: Vec<u32> = [c.gpu.entries * 2]
+    let i: u32 = 0
+    while i < c.gpu.entries {
+        // Two 16-bit numbers to a word.
+        let second = if i + 1 < c.gpu.entries { (i + 1) * 65536 } else { 0 }
+        indices.push(i + second)
+        i += 2
+    }
+    message(mut c.out, id, 5, indices)
+    message(mut c.out, id, 3, [])
+    message(mut c.out, id, 0, [])
+}
+
+/// Requests on the global, and on the feedback objects it makes.
+fn dmabuf_request(mut c: Client, object: u32, opcode: u32, a: [u32], s: Scratch) needs { Sys, std.Unsafe } {
+    if opcode == 0 {
+        forget(mut c, object)
+    } else if opcode == 1 {
+        c.kinds.insert(a[0], BUFFER_PARAMS)
+        c.planes.insert(a[0], [])
+    } else {
+        // get_default_feedback(new id) and get_surface_feedback(new id, surface)
+        c.kinds.insert(a[0], DMABUF_FEEDBACK)
+        send_feedback(mut c, a[0], s)
+    }
+}
+
+/// Closes the planes of a buffer that was being put together.
+fn drop_planes(mut c: Client, id: u32) needs { Sys } {
+    if c.planes.remove(id) is .Some(planes) {
+        for plane in planes {
+            let _ = Sys.close(plane.fd)
+        }
+    }
+}
+
+fn params_request(mut c: Client, object: u32, opcode: u32, a: [u32]) needs { Sys, Gl, std.Unsafe } {
+    if opcode == 0 {
+        drop_planes(mut c, object)
+        forget(mut c, object)
+    } else if opcode == 1 {
+        // add(fd, plane, offset, stride, layout high, layout low)
+        let fd = take_fd(mut c)
+        if fd < 0 { return }
+        let planes = c.planes.lookup(object) ?? []
+        if planes.len() >= MAX_PLANES {
+            let _ = Sys.close(fd)
+            return
+        }
+        planes.push(Plane { fd: fd, index: a[0], offset: a[1], stride: a[2], modifier: a[3].to_u64() * 0x100000000 + a[4].to_u64() })
+        c.planes.insert(object, move planes)
+    } else {
+        // create(width, height, format, flags), or create_immed with the new id first.
+        let at: u64 = if opcode == 3 { 1 } else { 0 }
+        let width = a[at]
+        let height = a[at + 1]
+        let planes = c.planes.lookup(object) ?? []
+        // No flags: nothing upside down or interlaced.
+        let made: Option<Image> = if a[at + 3] == 0 { import_image(c.gpu, width, height, a[at + 2], planes.view_of()) } else { .None }
+        // The GPU holds what it needs of the descriptors now.
+        drop_planes(mut c, object)
+        if made is .Some(image) {
+            let id = a[0]
+            if opcode == 2 {
+                // `created(buffer)`: here the id is ours to choose.
+                id = c.next_server_id
+                c.next_server_id += 1
+                message(mut c.out, object, 0, [id])
+            }
+            c.kinds.insert(id, BUFFER)
+            c.buffers.insert(id, Buffer { pool: 0, offset: 0, width: width, height: height, stride: 0, image: image.handle, texture: image.texture, framebuffer: image.framebuffer })
+        } else {
+            // failed
+            message(mut c.out, object, 1, [])
+        }
+    }
+}

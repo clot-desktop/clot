@@ -45,7 +45,13 @@ leave_portals() {
 trap 'exit 0' HUP INT TERM
 # Programs the compositor starts for a shortcut inherit these.
 export XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=clot CLOT_BIN="$clot"
-export QT_QPA_PLATFORM=wayland GSK_RENDERER=cairo GDK_DISABLE=vulkan,gl
+export QT_QPA_PLATFORM=wayland
+# Apps draw on the GPU if the compositor can read what they draw. If one misbehaves,
+# `touch ~/.config/clot/no-gpu` and log in again.
+[ ! -f "${XDG_CONFIG_HOME:-$HOME/.config}/clot/no-gpu" ] || export CLOT_NO_GPU=1
+if ! "$wm" --gpu >/dev/null 2>&1; then
+    export CLOT_NO_GPU=1 GSK_RENDERER=cairo GDK_DISABLE=vulkan,gl
+fi
 unset DISPLAY
 XKB_DEFAULT_LAYOUT="${XKB_DEFAULT_LAYOUT:-es}" WM_SECONDS="$seconds" \
     "$wm" --screen "$socket" $shot >"$log" 2>&1 &
