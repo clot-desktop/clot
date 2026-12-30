@@ -2,33 +2,178 @@
 namespace clot
 
 const ITEM_WIDTH: u32 = 140
+/// A pinned app that is not running shows only its icon.
+const PIN_WIDTH: u32 = 40
+const ICON: u32 = 18
 const DOCK_PADDING: u32 = 6
 /// What is left on the screen edge while hidden, to bring it back with the pointer.
 const HANDLE: u32 = 3
 
+/// What the dock knows about an app: how to start it and which icon it loaded.
+pub struct Known { id: str, exec: str, icon: u32 }
+
+/// One place on the dock. `window` is one more than its window number, or 0 if not running.
+@derive(Copy)
+struct Item { window: u32, app: u64 }
+
+/// The value of `Icon=` in the main section of a `.desktop` file.
+fn icon_name(text: str) -> str {
+    let inside = false
+    for line in text.lines() {
+        if line.starts_with("[") {
+            inside = line == "[Desktop Entry]"
+        } else if inside && line.starts_with("Icon=") {
+            return line[5..line.len()].trim().clone()
+        }
+    }
+    ""
+}
+
+/// Where an icon called `name` may be, best first.
+fn icon_paths(name: str, home: str) -> Vec<str> {
+    if name.is_empty() { return [] }
+    if name.starts_with("/") { return [name.clone()] }
+    let user = "$home/.local/share/icons/hicolor"
+    let system = "/usr/share/icons"
+    [
+        "$user/scalable/apps/$name.svg"
+        "$user/48x48/apps/$name.png"
+        "$system/hicolor/scalable/apps/$name.svg"
+        "$system/hicolor/48x48/apps/$name.png"
+        "$system/breeze-dark/apps/48/$name.svg"
+        "$system/breeze/apps/48/$name.svg"
+        "$system/hicolor/256x256/apps/$name.png"
+        "$system/hicolor/128x128/apps/$name.png"
+        "/usr/share/pixmaps/$name.svg"
+        "/usr/share/pixmaps/$name.png"
+    ]
+}
+
+/// The `.desktop` file of `id`, or "" if there is none.
+fn desktop_text(id: str, home: str) -> str needs { std.sys.Fs } {
+    for dir in ["$home/.local/share/applications", "/usr/share/applications"] {
+        try {
+            return std.sys.Fs.read_text(std.path.join(dir, "$id.desktop"))?
+        } catch {
+            _ => {}
+        }
+    }
+    ""
+}
+
+/// Where `id` is in `known`, reading its files the first time it is seen.
+fn learn(mut known: Vec<Known>, id: str, home: str, term: str) -> u64 needs { Bar, std.sys.Fs } {
+    for i in 0..known.len() {
+        if known[i].id == id { return i }
+    }
+    let text = desktop_text(id, home)
+    let exec = ""
+    if parse_entry(text, term) is .Some(app) { exec = app.exec.clone() }
+    let name = icon_name(text)
+    // Without a .desktop file, the id itself often names the icon.
+    if name.is_empty() { name = id.clone() }
+    let icon: u32 = 0
+    for path in icon_paths(name, home) {
+        icon = Bar.icon_load(std.bytes.of_str(path))
+        if icon != 0 { break }
+    }
+    known.push(Known { id: id.clone(), exec: exec, icon: icon })
+    known.len() - 1
+}
+
+/// The app id of window `i`.
+fn window_app(i: u32) -> str needs { Bar } {
+    let buffer: Vec<u8> = []
+    for _ in 0..64 { buffer.push(0) }
+    let len = Bar.window_id(i, mut buffer).to_u64()
+    let out = std.bytes.Bytes.new()
+    for b in buffer[0..len] { out.push_byte(b) }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+/// Pinned apps first, each with its first window if it has one, then the other windows.
+fn arrange_items(pinned: Vec<str>, windows: Vec<str>) -> Vec<(u32, str)> {
+    let items: Vec<(u32, str)> = []
+    let taken: Vec<u64> = []
+    for pin in pinned {
+        let window: u32 = 0
+        for i in 0..windows.len() {
+            if window == 0 && windows[i] == pin {
+                window = i.to_u32() + 1
+                taken.push(i)
+            }
+        }
+        items.push((window, pin.clone()))
+    }
+    for i in 0..windows.len() {
+        let used = false
+        for t in taken {
+            if t == i { used = true }
+        }
+        if !used { items.push((i.to_u32() + 1, windows[i].clone())) }
+    }
+    items
+}
+
+fn pinned_ids(list: str) -> Vec<str> {
+    let ids: Vec<str> = []
+    for part in list.split(",") {
+        let id = part.trim()
+        if !id.is_empty() { ids.push(id.clone()) }
+    }
+    ids
+}
+
+/// What the dock shows now. A pinned app with no `.desktop` file is left out.
+fn dock_items(config: Config, home: str, mut known: Vec<Known>) -> Vec<Item> needs { Bar, std.sys.Fs } {
+    let pinned: Vec<str> = []
+    for id in pinned_ids(config.dock_pinned) {
+        let app = learn(mut known, id, home, config.terminal)
+        if !known[app].exec.is_empty() { pinned.push(id.clone()) }
+    }
+    let windows: Vec<str> = []
+    for i in 0..Bar.window_count() { windows.push(window_app(i)) }
+    let items: Vec<Item> = []
+    for entry in arrange_items(pinned, windows) {
+        let app = learn(mut known, entry.1, home, config.terminal)
+        items.push(Item { window: entry.0, app: app })
+    }
+    items
+}
+
+fn item_width(item: Item) -> u32 {
+    if item.window == 0 { PIN_WIDTH } else { ITEM_WIDTH }
+}
+
 /// The surface includes the gap below the panel, so the pointer at the very edge of the
 /// screen is still on it and it does not hide and show in a loop.
-fn dock_size(count: u32, open: bool, margin: u32) -> (u32, u32) {
-    if count == 0 { return (0, 0) }
-    let width = count * ITEM_WIDTH + DOCK_PADDING * 2
+fn dock_size(items: Vec<Item>, open: bool, margin: u32) -> (u32, u32) {
+    if items.is_empty() { return (0, 0) }
+    let width = DOCK_PADDING * 2
+    for item in items { width += item_width(item) }
     let height = if open { HEIGHT + margin } else { HANDLE }
     (width, height)
 }
 
-/// Which task is at `x`, `.None` on the padding.
-fn task_at(x: u32, count: u32) -> Option<u32> {
-    if x < DOCK_PADDING { return .None }
-    let i = (x - DOCK_PADDING) / ITEM_WIDTH
-    if i < count { .Some(i) } else { .None }
+/// Which item is at `x`, `.None` on the padding.
+fn item_at(items: Vec<Item>, x: u32) -> Option<u64> {
+    let start = DOCK_PADDING
+    for i in 0..items.len() {
+        let end = start + item_width(items[i])
+        if x >= start && x < end { return .Some(i) }
+        start = end
+    }
+    .None
 }
 
-fn layout_dock(open: bool, config: Config) needs { Bar } {
-    let (width, height) = dock_size(Bar.window_count(), open || config.dock == "always", config.dock_margin)
+fn layout_dock(open: bool, config: Config, home: str, mut known: Vec<Known>) needs { Bar, std.sys.Fs } {
+    let items = dock_items(config, home, mut known)
+    let (width, height) = dock_size(items, open || config.dock == "always", config.dock_margin)
     Bar.reserve(if config.dock == "always" { height } else { 0 })
     Bar.resize(width, height)
 }
 
-fn draw_dock(width: u32, height: u32, config: Config) needs { Bar } {
+fn draw_dock(width: u32, height: u32, config: Config, home: str, mut known: Vec<Known>) needs { Bar, std.sys.Fs } {
     // Only the handle fits: a short line in the accent color.
     if height <= HANDLE {
         Bar.rect(width / 2 - 24, 0, 48, HANDLE, config.accent)
@@ -37,48 +182,73 @@ fn draw_dock(width: u32, height: u32, config: Config) needs { Bar } {
     }
     Bar.rect(0, 0, width, HEIGHT, RULE)
     Bar.rect(1, 1, width - 2, HEIGHT - 2, BACKGROUND)
-    for i in 0..Bar.window_count() {
-        let x = DOCK_PADDING + i * ITEM_WIDTH
-        let flags = Bar.window_flags(i)
-        let focused = flags % 2 == 1
-        let minimized = flags / 2 % 2 == 1
-        let color = if focused { FOREGROUND } else if minimized { RULE + 0x222222 } else { DIM }
-        mark(x + 8, (HEIGHT - DOTS * PITCH) / 2)
-        // Sixteen bytes of the name is what fits beside the mark.
-        let name: Vec<u8> = []
-        for _ in 0..16 { name.push(0) }
-        let len = Bar.window_name(i, mut name).to_u64()
-        let _ = Bar.text(x + 8 + DOTS * PITCH + 8, 0, name[0..len], color)
-        if focused { Bar.rect(x + 8, HEIGHT - 4, ITEM_WIDTH - 16, 2, config.accent) }
+    let x = DOCK_PADDING
+    for item in dock_items(config, home, mut known) {
+        let icon = known[item.app].icon
+        let left = if item.window == 0 { x + (PIN_WIDTH - ICON) / 2 } else { x + 8 }
+        if icon != 0 {
+            Bar.icon_draw(icon, left, (HEIGHT - ICON) / 2, ICON)
+        } else {
+            mark(left, (HEIGHT - DOTS * PITCH) / 2)
+        }
+        if item.window != 0 {
+            let window = item.window - 1
+            let flags = Bar.window_flags(window)
+            let focused = flags % 2 == 1
+            let minimized = flags / 2 % 2 == 1
+            let color = if focused { FOREGROUND } else if minimized { RULE + 0x222222 } else { DIM }
+            // Sixteen bytes of the name is what fits beside the icon.
+            let name: Vec<u8> = []
+            for _ in 0..16 { name.push(0) }
+            let len = Bar.window_name(window, mut name).to_u64()
+            let _ = Bar.text(x + 8 + ICON + 8, 0, name[0..len], color)
+            if focused { Bar.rect(x + 8, HEIGHT - 4, ITEM_WIDTH - 16, 2, config.accent) }
+        }
+        x += item_width(item)
     }
     Bar.commit()
 }
 
-fn run_dock(config: Config) -> u8 needs { Bar } {
+/// A running app is focused or minimized; a pinned one that is not gets started.
+fn click_dock(x: u32, config: Config, home: str, mut known: Vec<Known>) needs { Bar, std.sys.Fs } {
+    let items = dock_items(config, home, mut known)
+    let .Some(i) = item_at(items, x) else { return }
+    if items[i].window != 0 {
+        Bar.window_click(items[i].window - 1)
+    } else {
+        Bar.spawn(std.bytes.of_str(known[items[i].app].exec))
+    }
+}
+
+fn run_dock(config: Config) -> u8 needs { Bar, std.sys.Fs, std.sys.Env } {
     if config.dock == "off" { return 0 }
     if Bar.open(4, 0, 0) != 0 { return 1 }
+    let home = std.sys.Env.var("HOME") ?? ""
+    let known: Vec<Known> = []
     let open = false
     let value: u32 = 0
     let extra: u32 = 0
+    // Pinned apps are there before any window is.
+    layout_dock(open, config, home, mut known)
     loop {
         let event = Bar.next(mut value, mut extra)
         if event == EVENT_DRAW {
-            draw_dock(value, extra, config)
+            draw_dock(value, extra, config, home, mut known)
         } else if event == EVENT_WINDOWS {
-            layout_dock(open, config)
+            layout_dock(open, config, home, mut known)
         } else if event == EVENT_HOVER {
             if value == 1 {
                 Bar.wake_at(0)
                 open = true
-                layout_dock(open, config)
+                layout_dock(open, config, home, mut known)
             } else {
                 Bar.wake_at(Bar.now_ms() + config.dock_delay)
             }
         } else if event == EVENT_TICK {
             open = false
-            layout_dock(open, config)
+            layout_dock(open, config, home, mut known)
         } else if event == EVENT_CLICK {
-            if task_at(value, Bar.window_count()) is .Some(i) { Bar.window_click(i) }
+            click_dock(value, config, home, mut known)
         } else if event != EVENT_KEY && event != EVENT_SCROLL {
             break
         }
@@ -87,15 +257,29 @@ fn run_dock(config: Config) -> u8 needs { Bar } {
     0
 }
 
-test "the dock grows with the windows and hides to a handle" {
-    assert dock_size(0, true, 8) == (0, 0)
-    assert dock_size(2, true, 8) == (ITEM_WIDTH * 2 + DOCK_PADDING * 2, HEIGHT + 8)
-    assert dock_size(2, false, 8) == (ITEM_WIDTH * 2 + DOCK_PADDING * 2, HANDLE)
+test "pinned apps come first and take their window" {
+    let items = arrange_items(["konsole", "firefox"], ["vim", "firefox", "firefox"])
+    assert items.len() == 4
+    assert items[0] == (0, "konsole")
+    assert items[1] == (2, "firefox")
+    assert items[2] == (1, "vim")
+    assert items[3] == (3, "firefox")
 }
 
-test "a click lands on its task" {
-    assert task_at(0, 2).is_none()
-    assert (task_at(DOCK_PADDING, 2) ?? 9) == 0
-    assert (task_at(DOCK_PADDING + ITEM_WIDTH, 2) ?? 9) == 1
-    assert task_at(DOCK_PADDING + ITEM_WIDTH * 2, 2).is_none()
+test "the dock grows with what it holds and hides to a handle" {
+    let items: Vec<Item> = [Item { window: 0, app: 0 }, Item { window: 1, app: 1 }]
+    let width = PIN_WIDTH + ITEM_WIDTH + DOCK_PADDING * 2
+    assert dock_size([], true, 8) == (0, 0)
+    assert dock_size(items, true, 8) == (width, HEIGHT + 8)
+    assert dock_size(items, false, 8) == (width, HANDLE)
+    assert item_at(items, 0).is_none()
+    assert (item_at(items, DOCK_PADDING) ?? 9) == 0
+    assert (item_at(items, DOCK_PADDING + PIN_WIDTH) ?? 9) == 1
+    assert item_at(items, width - 1).is_none()
+}
+
+test "finds the icon name and where to look for it" {
+    assert icon_name("[Desktop Entry]\nIcon=firefox\n[Other]\nIcon=no\n") == "firefox"
+    assert icon_paths("/a/b.png", "/h").len() == 1
+    assert icon_paths("", "/h").is_empty()
 }

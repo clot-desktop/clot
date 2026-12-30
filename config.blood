@@ -11,6 +11,8 @@ pub struct Config {
     dock_delay: u64 = 600
     /// Pixels between it and the bottom of the screen.
     dock_margin: u32 = 8
+    /// Apps that stay on the dock: .desktop file names, separated by commas.
+    dock_pinned: str = "org.kde.konsole, org.kde.dolphin, firefox"
 }
 
 /// `#rrggbb`, or `.None` if it is anything else.
@@ -53,6 +55,8 @@ fn parse_config(text: str) -> Config {
         let .Some(at) = find_equals(line) else { continue }
         let key = line[0..at].trim()
         let value = line[at + 1..line.len()].trim()
+        // An empty list is a choice: nothing pinned.
+        if key == "dock_pinned" { config.dock_pinned = value.clone() }
         if value.is_empty() { continue }
         if key == "terminal" { config.terminal = value.clone() }
         if key == "files" { config.files = value.clone() }
@@ -104,4 +108,9 @@ test "reads the dock settings and ignores bad ones" {
     assert c.dock_delay == 250
     assert c.dock_margin == 8
     assert parse_config("dock = sideways").dock == "autohide"
+}
+
+test "the pinned apps can be emptied" {
+    assert parse_config("dock_pinned =\n").dock_pinned == ""
+    assert parse_config("dock_pinned = a, b\n").dock_pinned == "a, b"
 }

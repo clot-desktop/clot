@@ -13,6 +13,7 @@
 #include <unistd.h>
 #include <linux/input-event-codes.h>
 #include <pango/pangocairo.h>
+#include <librsvg/rsvg.h>
 #include <xkbcommon/xkbcommon.h>
 #include <wayland-client.h>
 /* The XML names an argument "namespace", which is fine in C. */
@@ -322,6 +323,59 @@ uint32_t bar_window_name(uint32_t i, uint8_t *out, size_t n) {
 uint32_t bar_window_flags(uint32_t i) {
     if (i >= bar.window_count) return 0;
     return (bar.windows[i].activated ? 1 : 0) | (bar.windows[i].minimized ? 2 : 0);
+}
+
+/* The whole app id, which names the .desktop file. */
+uint32_t bar_window_id(uint32_t i, uint8_t *out, size_t n) {
+    if (i >= bar.window_count) return 0;
+    size_t len = strlen(bar.windows[i].app_id);
+    if (len > n) len = n;
+    memcpy(out, bar.windows[i].app_id, len);
+    return (uint32_t)len;
+}
+
+/* --- icons --- */
+#define MAX_ICONS 64
+static struct { RsvgHandle *svg; cairo_surface_t *png; } icons[MAX_ICONS];
+static uint32_t icon_count;
+
+/* Loads a .svg or .png and returns its number, from 1; 0 if it is not there. */
+uint32_t bar_icon_load(const uint8_t *s, size_t n) {
+    char path[1024];
+    if (icon_count == MAX_ICONS || n < 4 || n >= sizeof path) return 0;
+    memcpy(path, s, n);
+    path[n] = 0;
+    if (access(path, R_OK)) return 0;
+    if (!strcmp(path + n - 4, ".png")) {
+        cairo_surface_t *png = cairo_image_surface_create_from_png(path);
+        if (cairo_surface_status(png) != CAIRO_STATUS_SUCCESS) { cairo_surface_destroy(png); return 0; }
+        icons[icon_count].png = png;
+    } else {
+        RsvgHandle *svg = rsvg_handle_new_from_file(path, NULL);
+        if (!svg) return 0;
+        icons[icon_count].svg = svg;
+    }
+    return ++icon_count;
+}
+
+void bar_icon_draw(uint32_t id, uint32_t x, uint32_t y, uint32_t size) {
+    if (!bar.cr || !id || id > icon_count) return;
+    cairo_save(bar.cr);
+    if (icons[id - 1].svg) {
+        RsvgRectangle area = { x, y, size, size };
+        rsvg_handle_render_document(icons[id - 1].svg, bar.cr, &area, NULL);
+    } else {
+        cairo_surface_t *png = icons[id - 1].png;
+        int w = cairo_image_surface_get_width(png), h = cairo_image_surface_get_height(png);
+        int side = w > h ? w : h;
+        if (side > 0) {
+            cairo_translate(bar.cr, x, y);
+            cairo_scale(bar.cr, (double)size / side, (double)size / side);
+            cairo_set_source_surface(bar.cr, png, 0, 0);
+            cairo_paint(bar.cr);
+        }
+    }
+    cairo_restore(bar.cr);
 }
 
 /* What a click on a task does: minimize the focused window, bring back any other. */

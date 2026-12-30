@@ -32,7 +32,7 @@ else in Blood.
 ## Build
 
 You need [Blood](https://github.com/anomalyco/blood) 0.0.26, Clang, `wayland-client`,
-`pangocairo`, `xkbcommon`, `libsystemd`, plus `konsole` and `dolphin` for the default buttons and `wpctl` for the volume.
+`pangocairo`, `xkbcommon`, `libsystemd`, `librsvg`, plus `konsole` and `dolphin` for the default buttons and `wpctl` for the volume.
 
 ```sh
 blood test
@@ -40,7 +40,7 @@ blood build clot.main -o clot
 ```
 
 The `c_flags` in `package.blood` came from `pkg-config` on Arch Linux. On another distro,
-replace them with the output of `pkg-config --cflags wayland-client pangocairo xkbcommon libsystemd`.
+replace them with the output of `pkg-config --cflags wayland-client pangocairo xkbcommon libsystemd librsvg-2.0`.
 
 ## Try it
 
@@ -66,6 +66,7 @@ accent = #dc1f3a
 dock = autohide    # or: always, off
 dock_delay = 600   # milliseconds before it hides
 dock_margin = 8    # pixels above the screen edge
+dock_pinned = org.kde.konsole, org.kde.dolphin, firefox   # .desktop names; empty for none
 ```
 
 The dock is the floating task bar at the bottom: click a window to bring it up, click the
