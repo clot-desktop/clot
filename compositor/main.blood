@@ -177,6 +177,14 @@ fn update(mut d: Desktop, width: u32, height: u32, s: Scratch) -> bool needs { S
 const FRAME_MS: u64 = 16
 
 /// Some app is waiting to be told to draw.
+fn now_ms(mut d: Desktop) -> u64 needs { Sys, std.Unsafe } {
+    if d.clock == 0 { d.clock = Sys.malloc(16) }
+    // CLOCK_MONOTONIC: seconds, then nanoseconds.
+    let _ = Sys.clock(1, d.clock)
+    let time = std.ffi.MutPtr.from_raw<u64>(d.clock)
+    time.read_at(0) * 1000 + time.read_at(1) / 1000000
+}
+
 fn frames_waiting(d: Desktop) -> bool {
     for c in d.clients {
         for sf in c.surfaces {
@@ -188,11 +196,7 @@ fn frames_waiting(d: Desktop) -> bool {
 
 /// Sends the clients everything queued for them.
 fn deliver(mut d: Desktop) needs { Sys, std.Unsafe } {
-    if d.clock == 0 { d.clock = Sys.malloc(16) }
-    // CLOCK_MONOTONIC: seconds, then nanoseconds.
-    let _ = Sys.clock(1, d.clock)
-    let time = std.ffi.MutPtr.from_raw<u64>(d.clock)
-    let now = time.read_at(0) * 1000 + time.read_at(1) / 1000000
+    let now = now_ms(mut d)
     if now >= d.last_frames + FRAME_MS {
         d.last_frames = now
         for c in mut d.clients { send_frames(mut c, (now % 0x100000000).to_u32()) }
@@ -291,6 +295,8 @@ fn serve(host_path: str, path: str, screenshot: str, click: str, debug: bool) ne
         save_placements(mut d)
         run_asked(mut d, path)
         if d.seat.leaving { break }
+        let moving = animate_all(mut d.clients, now_ms(mut d))
+        if moving { changed = true }
         if changed && free_buffer(host) is .Some(i) {
             let screen = Screen { pixels: canvas, width: host.width, height: host.height }
             let rects = redraw(mut d, screen, drawn.0 != host.width || drawn.1 != host.height)
@@ -314,7 +320,7 @@ fn serve(host_path: str, path: str, screenshot: str, click: str, debug: bool) ne
 
         let watched: Vec<i32> = [host.fd, listen_fd]
         for c in d.clients { watched.push(c.fd) }
-        let timeout: i32 = if frames_waiting(d) { FRAME_MS.to_i32() } else if !script.is_empty() { 30 } else { -1 }
+        let timeout: i32 = if moving || frames_waiting(d) { FRAME_MS.to_i32() } else if !script.is_empty() { 30 } else { -1 }
         let ready = wait(set, watched.view_of(), timeout)
 
         if ready[0] {

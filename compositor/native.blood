@@ -634,6 +634,8 @@ fn serve_screen(path: str, screenshot: str, seconds: u32, speeds: (u32, u32)) ->
         run_asked(mut d, path)
         deliver(mut d)
         if view.pending && now_us(clock) >= view.since + FLIP_TIMEOUT_US { view.pending = false }
+        let moving = animate_all(mut d.clients, now_ms(mut d))
+        if moving { changed = true }
         // While a frame waits for the refresh, changes pile up and go out in the next one.
         if changed && visible && !view.pending {
             let started = now_us(clock)
@@ -663,7 +665,7 @@ fn serve_screen(path: str, screenshot: str, seconds: u32, speeds: (u32, u32)) ->
         let listen_at = watched.len()
         watched.push(listen_fd)
         for c in d.clients { watched.push(c.fd) }
-        let timeout: i32 = if view.pending { 20 } else if frames_waiting(d) { FRAME_MS.to_i32() } else { 1000 }
+        let timeout: i32 = if view.pending { 20 } else if moving || frames_waiting(d) { FRAME_MS.to_i32() } else { 1000 }
         let ready = wait(set, watched.view_of(), timeout)
 
         if ready[card_at] && Sys.read(card, flip_report, 64) >= 32 && get(flip_report, 0) == FLIP_DONE && view.pending {

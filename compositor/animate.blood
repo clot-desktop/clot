@@ -1,0 +1,69 @@
+/// Windows and menus fade in as they rise into place, and leave the same way when minimized.
+namespace wm
+
+const ANIMATION_MS: u64 = 140
+/// Pixels below their place they start at.
+const SINK: u32 = 16
+
+/// Fast at first, settling at the end. `passed` out of `ANIMATION_MS`, the result out of 256.
+fn eased(passed: u64) -> u32 {
+    if passed >= ANIMATION_MS { return 256 }
+    let left = (256 - passed * 256 / ANIMATION_MS).to_u32()
+    256 - left * left / 256
+}
+
+/// Windows, menus and what floats over them; not the bar, the dock or the wallpaper.
+fn animates(sf: Surface) -> bool {
+    sf.toplevel != 0 || sf.popup != 0 || (sf.role != 0 && sf.layer == 3)
+}
+
+/// Moves every animation to `now`, in milliseconds. True while one is running.
+fn animate(mut sf: Surface, now: u64) -> bool {
+    if !animates(sf) { return false }
+    let there = sf.mapped && !sf.hidden && !sf.minimized
+    if there && !sf.seen {
+        sf.seen = true
+        sf.fading = false
+        sf.since = now
+    } else if !there && sf.seen {
+        sf.seen = false
+        // Only a minimized window still has something to show on its way out.
+        sf.fading = sf.minimized && sf.mapped && sf.toplevel != 0
+        sf.since = if sf.fading { now } else { 0 }
+    }
+    if sf.since == 0 {
+        sf.shade = 256
+        return false
+    }
+    let at = eased(now - sf.since)
+    sf.shade = if sf.fading { 256 - at } else { at }
+    if at == 256 {
+        sf.since = 0
+        sf.fading = false
+        sf.shade = 256
+    }
+    // One more round draws the last step.
+    true
+}
+
+fn animate_all(mut clients: Vec<Client>, now: u64) -> bool {
+    let running = false
+    for c in mut clients {
+        for sf in mut c.surfaces {
+            if animate(mut sf, now) { running = true }
+        }
+    }
+    running
+}
+
+test "a window fades in, and out when minimized" {
+    let sf = Surface { id: 1, toplevel: 2, mapped: true, frames: [], pixels: [] }
+    assert animate(mut sf, 1000) && sf.shade == 0
+    assert animate(mut sf, 1070) && sf.shade > 128 && sf.shade < 256
+    assert animate(mut sf, 1200) && sf.shade == 256
+    assert !animate(mut sf, 1300)
+    sf.minimized = true
+    assert animate(mut sf, 2000) && sf.fading && sf.shade == 256
+    assert animate(mut sf, 2200) && !sf.fading
+    assert !animate(mut sf, 2300)
+}

@@ -153,6 +153,14 @@ which produces an `EVENT_TICK`.
 - `str` never copies: a `@derive(Copy)` struct cannot hold one.
 - `max` is not a bare name: use `std.num.max`.
 
+## Text and animation
+
+- `compositor/font.blood` is Noto Sans (SIL OFL) pre-rendered to coverage values by a small
+  pangocairo program, so the compositor needs no font library. Characters are `u32` there:
+  `char` is not a type.
+- Animations live in `compositor/animate.blood`. A surface's `shade` must be in its damage
+  `Item`, and what it may cover is `reach(item)`, lower than its place while it rises.
+
 ## Apps with their own title bar
 
 - Never name a destroyed surface in an event: a `leave` for one is a fatal protocol error

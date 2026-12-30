@@ -26,6 +26,7 @@ struct Item {
     filled: bool = false
     /// The title bar's text, boiled down to a number: text cannot sit in a copied value.
     title: u64 = 0
+    shade: u32 = 256
 }
 
 fn fingerprint(text: str) -> u64 {
@@ -103,7 +104,7 @@ fn add_layer(mut items: Vec<Item>, clients: Vec<Client>, layer: u32) {
         for sf in c.surfaces {
             if sf.mapped && sf.role != 0 && sf.layer == layer {
                 let area = Area { x: sf.x, y: sf.y, width: sf.width, height: sf.height }
-                items.push(Item { client: c.id, surface: sf.id, kind: PLANE, area: area, left: sf.x.to_i32(), top: sf.y.to_i32() })
+                items.push(Item { client: c.id, surface: sf.id, kind: PLANE, area: area, left: sf.x.to_i32(), top: sf.y.to_i32(), shade: sf.shade })
                 add_children(mut items, c, sf.id, sf.x.to_i32(), sf.y.to_i32(), area)
             }
         }
@@ -124,8 +125,11 @@ fn scene_of(clients: Vec<Client>, focused: Target) -> Vec<Item> {
                 let frame = Area { x: less(sf.x, BORDER), y: less(sf.y, title + BORDER), width: width + BORDER * 2, height: height + title + BORDER * 2 }
                 let left = sf.x.to_i32() - sf.geometry_x.to_i32()
                 let top = sf.y.to_i32() - sf.geometry_y.to_i32()
-                items.push(Item { client: c.id, surface: sf.id, kind: WINDOW_ITEM, area: frame, left: left, top: top, focused: focused == window, filled: sf.sent_states >= 2, title: fingerprint(sf.title) })
+                items.push(Item { client: c.id, surface: sf.id, kind: WINDOW_ITEM, area: frame, left: left, top: top, focused: focused == window, filled: sf.sent_states >= 2, title: fingerprint(sf.title), shade: sf.shade })
+                let first = items.len()
                 add_children(mut items, c, sf.id, left, top, Area { x: sf.x, y: sf.y, width: width, height: height })
+                // What sits on a window comes and goes with it.
+                for i in first..items.len() { items[i].shade = sf.shade }
             }
         }
     }
@@ -139,15 +143,28 @@ fn scene_of(clients: Vec<Client>, focused: Target) -> Vec<Item> {
                 let area = Area { x: sf.x, y: sf.y, width: sf.sent_width, height: sf.sent_height }
                 let left = sf.x.to_i32() - sf.geometry_x.to_i32()
                 let top = sf.y.to_i32() - sf.geometry_y.to_i32()
-                items.push(Item { client: c.id, surface: sf.id, kind: MENU, area: area, left: left, top: top })
+                items.push(Item { client: c.id, surface: sf.id, kind: MENU, area: area, left: left, top: top, shade: sf.shade })
+                let first = items.len()
                 add_children(mut items, c, sf.id, left, top, area)
+                for i in first..items.len() { items[i].shade = sf.shade }
             }
         }
     }
     items
 }
 
-fn draw_item(clients: Vec<Client>, item: Item, screen: Screen) needs { std.Unsafe } {
+/// How far below its place something that is half there is drawn.
+fn sunk(shade: u32) -> u32 {
+    (256 - shade) * SINK / 256
+}
+
+/// The part of the screen an item paints now, counting that it may be drawn lower.
+fn reach(item: Item) -> Area {
+    Area { x: item.area.x, y: item.area.y, width: item.area.width, height: item.area.height + sunk(item.shade) }
+}
+
+fn draw_item(clients: Vec<Client>, item: Item, whole: Screen) needs { std.Unsafe } {
+    let screen = Screen { pixels: whole.pixels, width: whole.width, height: whole.height, clip: whole.clip, alpha: item.shade, down: sunk(item.shade) }
     for c in clients {
         if c.id != item.client { continue }
         for sf in c.surfaces {
@@ -169,14 +186,14 @@ fn draw_item(clients: Vec<Client>, item: Item, screen: Screen) needs { std.Unsaf
 fn compose(clients: Vec<Client>, scene: Vec<Item>, screen: Screen) needs { std.Unsafe } {
     fill(screen, screen.clip, BACKGROUND)
     for item in scene {
-        if is_empty(overlap(item.area, screen.clip)) { continue }
+        if is_empty(overlap(reach(item), screen.clip)) { continue }
         draw_item(clients, item, screen)
     }
 }
 
 /// Painted the same way at the same place. What it shows is told apart by its damage.
 fn same_item(a: Item, b: Item) -> bool {
-    a.client == b.client && a.surface == b.surface && a.kind == b.kind && a.area.x == b.area.x && a.area.y == b.area.y && a.area.width == b.area.width && a.area.height == b.area.height && a.left == b.left && a.top == b.top && a.focused == b.focused && a.filled == b.filled && a.title == b.title
+    a.client == b.client && a.surface == b.surface && a.kind == b.kind && a.area.x == b.area.x && a.area.y == b.area.y && a.area.width == b.area.width && a.area.height == b.area.height && a.left == b.left && a.top == b.top && a.focused == b.focused && a.filled == b.filled && a.title == b.title && a.shade == b.shade
 }
 
 /// What the app drew into a surface since the last frame, on the screen.
@@ -202,8 +219,8 @@ fn changes(before: Vec<Item>, now: Vec<Item>, clients: Vec<Client>, bounds: Area
             add_rect(mut rects, overlap(drawn_into(clients, now[i]), bounds))
             continue
         }
-        if i < before.len() { add_rect(mut rects, overlap(before[i].area, bounds)) }
-        if i < now.len() { add_rect(mut rects, overlap(now[i].area, bounds)) }
+        if i < before.len() { add_rect(mut rects, overlap(reach(before[i]), bounds)) }
+        if i < now.len() { add_rect(mut rects, overlap(reach(now[i]), bounds)) }
     }
     rects
 }

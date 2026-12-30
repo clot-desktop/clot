@@ -1,11 +1,15 @@
-/// Title bars: the Clot mark as icon, the window's name in a dot font, and two buttons.
+/// Title bars: the window's name and its buttons, smoothed and with round corners.
 namespace wm
 
-const TITLE: u32 = 26
+const TITLE: u32 = 32
 const BUTTON_WIDTH: u32 = 28
-const BAR_COLOR: u32 = 0x0a0a0a
+const BAR_COLOR: u32 = 0x202024
+const BAR_IDLE: u32 = 0x161618
+const BUTTON_COLOR: u32 = 0x3a3a40
+const BUTTON_IDLE: u32 = 0x29292d
+const CORNER: u32 = 10
 const TEXT: u32 = 0xf2f2f2
-const DIM_TEXT: u32 = 0x8a8a8a
+const DIM_TEXT: u32 = 0x76767c
 
 /// What is under a point of a title bar.
 const BAR: u32 = 1
@@ -15,129 +19,116 @@ const HIDE: u32 = 4
 /// An edge that resizes: `GRIP` plus its sides (1 top, 2 bottom, 4 left, 8 right).
 const GRIP: u32 = 16
 
-/// The seven rows of a 5x7 letter, the leftmost dot in bit 16.
-fn glyph(c: u32) -> [u32; 7] {
-    match c {
-        'a' => [0, 0, 14, 1, 15, 17, 15],
-        'b' => [16, 16, 30, 17, 17, 17, 30],
-        'c' => [0, 0, 14, 16, 16, 16, 14],
-        'd' => [1, 1, 15, 17, 17, 17, 15],
-        'e' => [0, 0, 14, 17, 31, 16, 14],
-        'f' => [6, 8, 28, 8, 8, 8, 8],
-        'g' => [0, 0, 15, 17, 15, 1, 14],
-        'h' => [16, 16, 30, 17, 17, 17, 17],
-        'i' => [4, 0, 12, 4, 4, 4, 14],
-        'j' => [2, 0, 6, 2, 2, 18, 12],
-        'k' => [16, 16, 18, 20, 24, 20, 18],
-        'l' => [12, 4, 4, 4, 4, 4, 14],
-        'm' => [0, 0, 26, 21, 21, 21, 21],
-        'n' => [0, 0, 30, 17, 17, 17, 17],
-        'o' => [0, 0, 14, 17, 17, 17, 14],
-        'p' => [0, 0, 30, 17, 30, 16, 16],
-        'q' => [0, 0, 15, 17, 15, 1, 1],
-        'r' => [0, 0, 22, 24, 16, 16, 16],
-        's' => [0, 0, 15, 16, 14, 1, 30],
-        't' => [8, 8, 28, 8, 8, 8, 6],
-        'u' => [0, 0, 17, 17, 17, 19, 13],
-        'v' => [0, 0, 17, 17, 17, 10, 4],
-        'w' => [0, 0, 17, 17, 21, 21, 10],
-        'x' => [0, 0, 17, 10, 4, 10, 17],
-        'y' => [0, 0, 17, 17, 15, 1, 14],
-        'z' => [0, 0, 31, 2, 4, 8, 31],
-        '0' => [14, 17, 19, 21, 25, 17, 14],
-        '1' => [4, 12, 4, 4, 4, 4, 14],
-        '2' => [14, 17, 1, 2, 4, 8, 31],
-        '3' => [30, 1, 1, 14, 1, 1, 30],
-        '4' => [2, 6, 10, 18, 31, 2, 2],
-        '5' => [31, 16, 30, 1, 1, 17, 14],
-        '6' => [6, 8, 16, 30, 17, 17, 14],
-        '7' => [31, 1, 2, 4, 8, 8, 8],
-        '8' => [14, 17, 17, 14, 17, 17, 14],
-        '9' => [14, 17, 17, 15, 1, 2, 12],
-        '-' => [0, 0, 0, 31, 0, 0, 0],
-        '.' => [0, 0, 0, 0, 0, 12, 12],
-        ':' => [0, 12, 12, 0, 12, 12, 0],
-        '/' => [1, 1, 2, 4, 8, 16, 16],
-        '~' => [0, 0, 8, 21, 2, 0, 0],
-        '_' => [0, 0, 0, 0, 0, 0, 31],
-        '(' => [2, 4, 8, 8, 8, 4, 2],
-        ')' => [8, 4, 2, 2, 2, 4, 8],
-        '@' => [14, 17, 23, 21, 23, 16, 14],
-        _ => [0, 0, 0, 0, 0, 0, 0],
-    }
+fn hex(b: u8) -> u32 {
+    if b <= '9' { (b - '0').to_u32() } else { (b - 'a' + 10).to_u32() }
 }
 
-/// The font has lowercase only: capitals and Spanish accents map to it.
-fn plain(c: u32) -> u32 {
-    if c >= 'A' && c <= 'Z' {
-        c + 32
-    } else if c == 'á' || c == 'Á' {
-        'a'
-    } else if c == 'é' || c == 'É' {
-        'e'
-    } else if c == 'í' || c == 'Í' {
-        'i'
-    } else if c == 'ó' || c == 'Ó' {
-        'o'
-    } else if c == 'ú' || c == 'Ú' {
-        'u'
-    } else if c == 'ñ' || c == 'Ñ' {
-        'n'
-    } else {
-        c
-    }
+fn byte_at(text: str, i: u64) -> u32 {
+    hex(text.byte(i)) * 16 + hex(text.byte(i + 1))
 }
 
-/// Writes `text` with two pixel dots, stopping before `limit`.
+/// The letter for `c`, or `?` for one the font does not have.
+fn shape_of(c: u32) -> str {
+    let found = letter(c)
+    if found.is_empty() { letter('?') } else { found }
+}
+
+fn text_width(text: str) -> u32 {
+    let width: u32 = 0
+    for c in text.chars() { width += byte_at(shape_of(c), 0) }
+    width
+}
+
+/// Writes `text`, smoothed over whatever is there, stopping before `limit`.
 fn draw_text(screen: Screen, x: u32, y: u32, limit: u32, text: str, color: u32) needs { std.Unsafe } {
     let at = x
     for c in text.chars() {
-        if at + 10 > limit { return }
-        let rows = glyph(plain(c))
-        for row in 0..7 {
-            let bits = rows[row]
-            let mask: u32 = 16
-            for col in 0..5 {
-                if bits / mask % 2 == 1 {
-                    fill(screen, Area { x: at + col.to_u32() * 2, y: y + row.to_u32() * 2, width: 2, height: 2 }, color)
-                }
-                mask /= 2
+        let shape = shape_of(c)
+        let width = byte_at(shape, 0)
+        if at + width > limit { return }
+        for row in 0..LINE {
+            for col in 0..width {
+                let cover = byte_at(shape, 2 + (row * width + col).to_u64() * 2)
+                if cover > 0 { blend(screen, at + col, y + row, color, cover + cover / 128) }
             }
         }
-        at += 12
+        at += width
     }
 }
 
-/// The title bar sits on top of the window's own area.
-fn draw_title(sf: Surface, width: u32, focused: bool, screen: Screen) needs { std.Unsafe } {
-    let top = less(sf.y, TITLE)
-    fill(screen, Area { x: sf.x, y: top, width: width, height: TITLE }, BAR_COLOR)
-    let color = if focused { TEXT } else { DIM_TEXT }
-    // The mark: a lit blood cell.
-    let mark: [u32; 7] = [14, 27, 23, 31, 31, 31, 14]
-    for row in 0..7 {
-        let mask: u32 = 16
-        for col in 0..5 {
-            if mark[row] / mask % 2 == 1 {
-                fill(screen, Area { x: sf.x + 8 + col.to_u32() * 2, y: top + 6 + row.to_u32() * 2, width: 2, height: 2 }, FOCUSED)
-            }
-            mask /= 2
+/// How much of the pixel at (`col`, `row`) of a corner of radius `r` is inside the curve,
+/// out of 256. (0, 0) is the outermost pixel.
+fn inside_corner(col: u32, row: u32, r: u32) -> u32 {
+    let inside: u32 = 0
+    // Sixteen points per pixel, in eighths of a pixel.
+    let center = r * 8
+    for i in 0u32..4 {
+        for j in 0u32..4 {
+            let dx = less(center, col * 8 + i * 2 + 1)
+            let dy = less(center, row * 8 + j * 2 + 1)
+            if dx * dx + dy * dy <= center * center { inside += 16 }
         }
     }
-    let buttons = less(sf.x + width, BUTTON_WIDTH * 2)
-    let hide = less(buttons, BUTTON_WIDTH)
-    draw_text(screen, sf.x + 26, top + 6, less(hide, 6), sf.title, color)
-    // Minimize: a low line.
-    fill(screen, Area { x: hide + 9, y: top + 16, width: 10, height: 2 }, color)
-    // Maximize: a hollow square.
-    fill(screen, Area { x: buttons + 9, y: top + 8, width: 10, height: 10 }, color)
-    fill(screen, Area { x: buttons + 11, y: top + 10, width: 6, height: 6 }, BAR_COLOR)
-    // Close: a cross.
-    let close = buttons + BUTTON_WIDTH
-    for i in 0..5 {
-        let d = i.to_u32() * 2
-        fill(screen, Area { x: close + 9 + d, y: top + 8 + d, width: 2, height: 2 }, FOCUSED)
-        fill(screen, Area { x: close + 17 - d, y: top + 8 + d, width: 2, height: 2 }, FOCUSED)
+    inside
+}
+
+/// A rectangle with its two top corners rounded.
+fn fill_rounded(screen: Screen, area: Area, r: u32, color: u32) needs { std.Unsafe } {
+    fill(screen, Area { x: area.x, y: area.y + r, width: area.width, height: less(area.height, r) }, color)
+    fill(screen, Area { x: area.x + r, y: area.y, width: less(area.width, r * 2), height: r }, color)
+    for row in 0..r {
+        for col in 0..r {
+            let cover = inside_corner(col, row, r)
+            blend(screen, area.x + col, area.y + row, color, cover)
+            blend(screen, area.x + area.width - 1 - col, area.y + row, color, cover)
+        }
+    }
+}
+
+/// A round button of radius `r` centered on (`x`, `y`).
+fn disc(screen: Screen, x: u32, y: u32, r: u32, color: u32) needs { std.Unsafe } {
+    for row in 0..r {
+        for col in 0..r {
+            let cover = inside_corner(col, row, r)
+            let left = less(x, r) + col
+            let top = less(y, r) + row
+            let right = x + r - 1 - col
+            let bottom = y + r - 1 - row
+            blend(screen, left, top, color, cover)
+            blend(screen, right, top, color, cover)
+            blend(screen, left, bottom, color, cover)
+            blend(screen, right, bottom, color, cover)
+        }
+    }
+}
+
+/// The title bar sits on top of the window's own area: the name in the middle, three round
+/// buttons on the right.
+fn draw_title(sf: Surface, width: u32, focused: bool, screen: Screen) needs { std.Unsafe } {
+    let top = less(sf.y, TITLE)
+    let color = if focused { TEXT } else { DIM_TEXT }
+    let buttons = less(sf.x + width, BUTTON_WIDTH * 3)
+    let room = less(buttons, sf.x + 12)
+    let wide = text_width(sf.title)
+    // Centered on the window, unless that would run into the buttons.
+    let centered = sf.x + less(width, wide) / 2
+    let at = if centered + wide < buttons { centered } else { sf.x + 12 + less(room, wide) }
+    draw_text(screen, at, top + (TITLE - LINE) / 2, buttons, sf.title, color)
+
+    let middle = top + TITLE / 2
+    let round = if focused { BUTTON_COLOR } else { BUTTON_IDLE }
+    let hide = buttons + BUTTON_WIDTH / 2
+    let grow = hide + BUTTON_WIDTH
+    let close = grow + BUTTON_WIDTH
+    disc(screen, hide, middle, 9, round)
+    disc(screen, grow, middle, 9, round)
+    disc(screen, close, middle, 9, if focused { FOCUSED } else { BUTTON_IDLE })
+    fill(screen, Area { x: less(hide, 4), y: middle + 2, width: 8, height: 2 }, color)
+    fill(screen, Area { x: less(grow, 4), y: less(middle, 4), width: 8, height: 8 }, color)
+    fill(screen, Area { x: less(grow, 3), y: less(middle, 3), width: 6, height: 6 }, round)
+    for i in 0u32..8 {
+        fill(screen, Area { x: less(close, 4) + i, y: less(middle, 4) + i, width: 2, height: 1 }, TEXT)
+        fill(screen, Area { x: close + 3 - i, y: less(middle, 4) + i, width: 2, height: 1 }, TEXT)
     }
 }
 
@@ -165,5 +156,6 @@ test "title bar parts" {
     assert title_part(w, 170, 40) == MAXIMIZE
     assert title_part(w, 140, 40) == HIDE
     assert title_part(w, 20, 70) == 0
-    assert plain('Ñ') == 'n'
+    assert text_width("Añ?") > 0 && text_width("\u{4e00}") == text_width("?")
+    assert inside_corner(0, 0, 10) == 0 && inside_corner(9, 9, 10) == 256
 }

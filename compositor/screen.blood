@@ -46,6 +46,11 @@ struct Surface {
     sub_y: u32 = 0
     app_id: str = ""
     minimized: bool = false
+    /// Appearing or leaving: when it began, how far it is (256 is all there) and which way.
+    since: u64 = 0
+    shade: u32 = 256
+    fading: bool = false
+    seen: bool = false
     /// Menus: the popup object, its place among them and what it hangs from.
     popup: u32 = 0
     popup_order: u32 = 0
@@ -89,9 +94,11 @@ const RIGHT: u32 = 8
 const LAYERS: u32 = 4
 /// Space around windows, and the frame drawn inside it.
 const GAP: u32 = 6
-const BORDER: u32 = 2
+const BORDER: u32 = 1
 const FOCUSED: u32 = 0xdc1f3a
-const UNFOCUSED: u32 = 0x262626
+const UNFOCUSED: u32 = 0x2a2a2e
+/// The thin line around a window.
+const EDGE: u32 = 0x45454d
 
 /// Where a frame is being composed. Nothing outside `clip` is touched.
 @derive(Copy)
@@ -100,6 +107,9 @@ struct Screen {
     width: u32
     height: u32
     clip: Area = Area { x: 0, y: 0, width: 65535, height: 65535 }
+    /// While something appears or leaves: how solid it is, out of 256, and how far down.
+    alpha: u32 = 256
+    down: u32 = 0
 }
 
 /// A rectangle on the screen.
@@ -339,7 +349,7 @@ fn stacked(clients: Vec<Client>) -> Vec<Target> {
     let levels: Vec<u32> = []
     for c in clients {
         for sf in c.surfaces {
-            if sf.toplevel != 0 && sf.mapped && !sf.hidden && !sf.minimized { levels.push(sf.stack) }
+            if sf.toplevel != 0 && sf.mapped && !sf.hidden && (!sf.minimized || sf.fading) { levels.push(sf.stack) }
         }
     }
     levels.sort()
@@ -351,7 +361,7 @@ fn stacked(clients: Vec<Client>) -> Vec<Target> {
         last = .Some(level)
         for c in clients {
             for sf in c.surfaces {
-                if sf.stack == level && sf.toplevel != 0 && sf.mapped && !sf.hidden && !sf.minimized {
+                if sf.stack == level && sf.toplevel != 0 && sf.mapped && !sf.hidden && (!sf.minimized || sf.fading) {
                     found.push(Target { client: c.id, surface: sf.id })
                 }
             }
@@ -378,7 +388,13 @@ fn paint_window(sf: Surface, focused: bool, screen: Screen) needs { std.Unsafe }
     let area = Area { x: sf.x, y: sf.y, width: width, height: height }
     let title: u32 = if sf.decorated { TITLE } else { 0 }
     let frame = Area { x: less(area.x, BORDER), y: less(area.y, title + BORDER), width: area.width + BORDER * 2, height: area.height + title + BORDER * 2 }
-    fill(screen, frame, if focused { FOCUSED } else { UNFOCUSED })
+    if sf.decorated {
+        // Round at the top, where the title bar is ours to shape.
+        fill_rounded(screen, frame, CORNER, if focused { EDGE } else { UNFOCUSED })
+        fill_rounded(screen, Area { x: area.x, y: less(area.y, TITLE), width: width, height: TITLE }, CORNER - BORDER, if focused { BAR_COLOR } else { BAR_IDLE })
+    } else {
+        fill(screen, frame, if focused { EDGE } else { UNFOCUSED })
+    }
     fill(screen, area, BACKGROUND)
     paint(sf, area, sf.geometry_x, sf.geometry_y, screen)
     if sf.decorated { draw_title(sf, width, focused, screen) }
@@ -390,33 +406,62 @@ fn paint_window(sf: Surface, focused: bool, screen: Screen) needs { std.Unsafe }
             for col in 0..(row + 1) {
                 let x = less(right, col.to_u32() * 4 + 4)
                 let y = less(bottom, (2 - row).to_u32() * 4 + 4)
-                fill(screen, Area { x: x, y: y, width: 2, height: 2 }, FOCUSED)
+                fill(screen, Area { x: x, y: y, width: 2, height: 2 }, EDGE)
             }
         }
     }
 }
 
+/// `over` on top of `under`, `alpha` out of 256.
+fn mix(under: u32, over: u32, alpha: u32) -> u32 {
+    let rest = 256 - alpha
+    let red_blue = ((under % 0x1000000 / 0x10000 * rest + over % 0x1000000 / 0x10000 * alpha) / 256) * 0x10000 + (under % 256 * rest + over % 256 * alpha) / 256
+    let green = (under / 256 % 256 * rest + over / 256 % 256 * alpha) / 256
+    0xff000000 + red_blue + green * 256
+}
+
+/// The part of `area`, moved `down`, that may be painted.
+fn visible_part(screen: Screen, area: Area) -> Area {
+    let moved = Area { x: area.x, y: area.y + screen.down, width: area.width, height: area.height }
+    overlap(overlap(moved, screen.clip), Area { x: 0, y: 0, width: screen.width, height: screen.height })
+}
+
+fn set_pixel(screen: Screen, at: u64, color: u32, alpha: u32) needs { std.Unsafe } {
+    if alpha >= 256 {
+        write_word(screen.pixels, at, color)
+    } else {
+        write_word(screen.pixels, at, mix(read_word(screen.pixels, at), color, alpha))
+    }
+}
+
+/// One pixel, `cover` out of 256.
+fn blend(screen: Screen, x: u32, y: u32, color: u32, cover: u32) needs { std.Unsafe } {
+    let part = visible_part(screen, Area { x: x, y: y, width: 1, height: 1 })
+    if part.width == 0 || part.height == 0 || cover == 0 { return }
+    set_pixel(screen, (part.y * screen.width + part.x).to_u64(), color, cover * screen.alpha / 256)
+}
+
 fn fill(screen: Screen, area: Area, color: u32) needs { std.Unsafe } {
-    let part = overlap(overlap(area, screen.clip), Area { x: 0, y: 0, width: screen.width, height: screen.height })
+    let part = visible_part(screen, area)
     for y in part.y..(part.y + part.height) {
         let row = (y * screen.width).to_u64()
-        for x in part.x..(part.x + part.width) { write_word(screen.pixels, row + x.to_u64(), color) }
+        for x in part.x..(part.x + part.width) { set_pixel(screen, row + x.to_u64(), color, screen.alpha) }
     }
 }
 
 /// Copies a surface into `area`, starting at (`from_x`, `from_y`) inside it.
 fn paint(sf: Surface, area: Area, from_x: u32, from_y: u32, screen: Screen) needs { std.Unsafe } {
     let wanted = Area { x: area.x, y: area.y, width: min(area.width, less(sf.width, from_x)), height: min(area.height, less(sf.height, from_y)) }
-    let part = overlap(overlap(wanted, screen.clip), Area { x: 0, y: 0, width: screen.width, height: screen.height })
+    let part = visible_part(screen, wanted)
     for y in 0..part.height {
         let row = ((part.y + y) * screen.width + part.x).to_u64()
-        let from = ((from_y + part.y - area.y + y) * sf.width + from_x + part.x - area.x).to_u64()
+        let from = ((from_y + part.y - screen.down - area.y + y) * sf.width + from_x + part.x - area.x).to_u64()
         for x in 0..part.width {
             let pixel = sf.pixels[from + x.to_u64()]
             // Bars and menus leave fully transparent pixels around what they draw. Windows
             // may use a format with no alpha, so theirs are always copied.
             if sf.role != 0 && pixel < 0x01000000 { continue }
-            write_word(screen.pixels, row + x.to_u64(), pixel)
+            set_pixel(screen, row + x.to_u64(), pixel, screen.alpha)
         }
     }
 }
