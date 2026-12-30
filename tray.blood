@@ -1,0 +1,86 @@
+/// Apps running in the background, on the top bar: their icons and their menus.
+namespace clot
+
+/// A piece of text C keeps about item `i`: 0 icon name, 1 theme path, 2 bus name, 3 menu path.
+fn tray_text(i: u32, field: u32) -> str needs { Bar } {
+    let buffer: Vec<u8> = []
+    for _ in 0..256 { buffer.push(0) }
+    let len = Bar.tray_text(i, field, mut buffer).to_u64()
+    utf8(buffer[0..len])
+}
+
+fn utf8(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in bytes { out.push_byte(b) }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+/// Where a tray icon called `name` may be: the app's own folder, then the themes.
+fn tray_icon_paths(name: str, theme: str, home: str) -> Vec<str> {
+    let paths: Vec<str> = []
+    if name.is_empty() { return paths }
+    if !theme.is_empty() {
+        for dir in ["", "/hicolor/22x22/apps", "/hicolor/22x22/status", "/hicolor/48x48/apps"] {
+            paths.push("$theme$dir/$name.png")
+            paths.push("$theme$dir/$name.svg")
+        }
+    }
+    for dir in ["breeze-dark/status/22", "breeze-dark/status/symbolic", "Adwaita/symbolic/status", "hicolor/22x22/status"] {
+        paths.push("/usr/share/icons/$dir/$name.svg")
+        paths.push("/usr/share/icons/$dir/$name.png")
+    }
+    for path in icon_paths(name, home) { paths.push(path.clone()) }
+    paths
+}
+
+/// The loaded icon called `name`, remembered so that each file is read once.
+fn tray_icon(mut known: Vec<Known>, name: str, theme: str, home: str) -> u32 needs { Bar } {
+    for k in known {
+        if k.id == name { return k.icon }
+    }
+    let icon: u32 = 0
+    for path in tray_icon_paths(name, theme, home) {
+        icon = Bar.icon_load(std.bytes.of_str(path))
+        if icon != 0 { break }
+    }
+    known.push(Known { id: name.clone(), exec: "", icon: icon })
+    icon
+}
+
+/// Shows the menu of item `i`, if it has one.
+fn open_tray_menu(i: u32) needs { Bar } {
+    let service = tray_text(i, 2)
+    let path = tray_text(i, 3)
+    if service.is_empty() || path.is_empty() { return }
+    Bar.spawn_self(std.bytes.of_str("tray $service $path"))
+}
+
+/// What choosing entry `id` runs. `service` and `path` are D-Bus names, checked in C.
+fn menu_command(service: str, path: str, id: u32) -> str {
+    "busctl --user call '$service' '$path' com.canonical.dbusmenu Event isvu -- ${id.to_i32()} clicked i 0 0"
+}
+
+/// The menu of a background app, drawn like our other menus.
+fn run_tray_menu(service: str, path: str, config: Config) -> u8 needs { Bar } {
+    let count = Bar.menu_load(std.bytes.of_str(service), std.bytes.of_str(path))
+    if count == 0 { return 0 }
+    let entries: Vec<App> = []
+    for i in 0..count {
+        let buffer: Vec<u8> = []
+        for _ in 0..128 { buffer.push(0) }
+        let len = Bar.menu_label(i, mut buffer).to_u64()
+        entries.push(App { name: utf8(buffer[0..len]).clone(), exec: menu_command(service, path, Bar.menu_id(i)) })
+    }
+    let rows = if entries.len() < ROWS { entries.len() } else { ROWS }
+    run_menu(entries, "menu", rows, config.accent)
+}
+
+test "looks in the app's own folder first" {
+    let paths = tray_icon_paths("chat", "/opt/chat", "/h")
+    assert paths[0] == "/opt/chat/chat.png"
+    assert tray_icon_paths("", "/opt/chat", "/h").is_empty()
+}
+
+test "choosing an entry tells the app" {
+    assert menu_command(":1.5", "/Menu", 3) == "busctl --user call ':1.5' '/Menu' com.canonical.dbusmenu Event isvu -- 3 clicked i 0 0"
+}

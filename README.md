@@ -19,7 +19,7 @@
 
 | Piece | What it does |
 |---|---|
-| **Bar** | Launcher, terminal and file manager buttons; network, volume, battery, clock and power |
+| **Bar** | Launcher, terminal and file manager buttons; background apps, network, Bluetooth, volume, battery, clock and power |
 | **Launcher** | Lists your `.desktop` apps, filters as you type, arrows and Enter |
 | **Power menu** | Suspend, log out, restart, shut down; the last three ask twice |
 | **Notifications** | Cards under the top right corner; click to dismiss |
@@ -29,6 +29,9 @@
 No toolkit: Wayland (`wlr-layer-shell`), cairo and pango through a small C file, everything
 else in Blood.
 
+
+The top bar shows the apps running in the background (their tray icons: left click to open,
+right click for the menu), the network, Bluetooth, volume, battery and clock.
 ## Build
 
 You need [Blood](https://github.com/anomalyco/blood) 0.0.26, Clang, `wayland-client`,

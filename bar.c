@@ -20,9 +20,10 @@
 #include "layer-shell.h"
 #include "notify.h"
 #include "toplevels.h"
+#include "tray.h"
 
 enum { EVENT_CLOSED, EVENT_DRAW, EVENT_CLICK, EVENT_KEY, EVENT_SCROLL, EVENT_NOTE, EVENT_NOTE_GONE, EVENT_TICK,
-    EVENT_WINDOWS, EVENT_HOVER };
+    EVENT_WINDOWS, EVENT_HOVER, EVENT_TRAY, EVENT_MENU };
 #define ROW 30
 #define MAX_WINDOWS 32
 
@@ -62,7 +63,7 @@ static struct {
     unsigned window_count;
     int windows_changed, hover, hover_changed;
     uint64_t wake_at; /* monotonic ms, 0 for never */
-    int clicked;
+    int clicked, menu_clicked;
     uint32_t click_x;
     time_t drawn;
     double scroll; /* accumulated wheel or touchpad movement */
@@ -186,6 +187,10 @@ static void pointer_button(void *d, struct wl_pointer *p, uint32_t serial, uint3
         bar.click_x = (uint32_t)bar.pointer_x;
         bar.click_y = bar.pointer_y > 0 ? (uint32_t)bar.pointer_y : 0;
         bar.clicked = 1;
+    }
+    if (button == BTN_RIGHT && state == WL_POINTER_BUTTON_STATE_PRESSED && bar.mode == 0 && bar.pointer_x >= 0) {
+        bar.click_x = (uint32_t)bar.pointer_x;
+        bar.menu_clicked = 1;
     }
 }
 static void pointer_axis(void *d, struct wl_pointer *p, uint32_t time, uint32_t axis, wl_fixed_t value) {
@@ -378,6 +383,10 @@ void bar_icon_draw(uint32_t id, uint32_t x, uint32_t y, uint32_t size) {
     cairo_restore(bar.cr);
 }
 
+uint32_t bar_tray_draw(uint32_t i, uint32_t x, uint32_t y, uint32_t size) {
+    return bar.cr ? tray_paint(bar.cr, i, x, y, size) : 0;
+}
+
 /* What a click on a task does: minimize the focused window, bring back any other. */
 void bar_window_click(uint32_t i) {
     if (i >= bar.window_count || !bar.seat) return;
@@ -512,6 +521,7 @@ int32_t bar_open(uint32_t mode, uint32_t width, uint32_t height) {
         }
     } else {
         create_surface(mode, width, height);
+        if (mode == 0) tray_open();
     }
     bar.running = 1;
     return 0;
@@ -528,6 +538,19 @@ uint32_t bar_next(uint32_t *value, uint32_t *extra) {
             *extra = bar.click_y;
             return EVENT_CLICK;
         }
+        if (bar.menu_clicked) {
+            bar.menu_clicked = 0;
+            *value = bar.click_x;
+            return EVENT_MENU;
+        }
+        if (bar.mode == 0) {
+            int wanted = tray_wants_menu();
+            if (wanted >= 0) {
+                /* Its menu is shown from Blood. */
+                *value = (uint32_t)wanted;
+                return EVENT_TRAY;
+            }
+        }
         if (bar.key_head != bar.key_tail) {
             uint32_t *slot = bar.keys[bar.key_head++ % 64];
             bar.dirty = 1;
@@ -542,12 +565,13 @@ uint32_t bar_next(uint32_t *value, uint32_t *extra) {
             bar.dirty = 1;
             return EVENT_SCROLL;
         }
+        /* Only the dock is told about windows. */
+        if (bar.windows_changed) {
+            bar.windows_changed = 0;
+            bar.dirty = 1;
+            return EVENT_WINDOWS;
+        }
         if (bar.mode == 4) {
-            if (bar.windows_changed) {
-                bar.windows_changed = 0;
-                bar.dirty = 1;
-                return EVENT_WINDOWS;
-            }
             if (bar.hover_changed) {
                 bar.hover_changed = 0;
                 *value = bar.hover;
@@ -592,9 +616,10 @@ uint32_t bar_next(uint32_t *value, uint32_t *extra) {
         while (wl_display_prepare_read(bar.display) != 0) wl_display_dispatch_pending(bar.display);
         wl_display_flush(bar.display);
         /* poll ignores the second entry when there is no bus: its fd is -1 */
-        struct pollfd pfd[2] = {
+        struct pollfd pfd[3] = {
             { wl_display_get_fd(bar.display), POLLIN, 0 },
             { notify_fd(), notify_events(), 0 },
+            { tray_fd(), tray_events(), 0 },
         };
         int timeout = -1;
         if (bar.mode == 0) {
@@ -603,9 +628,10 @@ uint32_t bar_next(uint32_t *value, uint32_t *extra) {
             uint64_t ms = bar_now_ms();
             timeout = bar.wake_at > ms ? (int)(bar.wake_at - ms) : 0;
         }
-        if (poll(pfd, 2, timeout) > 0 && (pfd[0].revents & POLLIN)) wl_display_read_events(bar.display);
+        if (poll(pfd, 3, timeout) > 0 && (pfd[0].revents & POLLIN)) wl_display_read_events(bar.display);
         else wl_display_cancel_read(bar.display);
         if (notify_process() < 0) break;
+        if (bar.mode == 0 && tray_process()) bar.dirty = 1;
         if (wl_display_dispatch_pending(bar.display) < 0 || wl_display_get_error(bar.display)) break;
     }
     return EVENT_CLOSED;

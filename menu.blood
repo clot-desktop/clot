@@ -15,7 +15,7 @@ fn is_menu(command_line: [u8], mode: str) -> bool {
     let text = std.bytes.Bytes.new()
     for b in words { text.push_byte(b) }
     let line = text.to_str() catch { std.Malformed { .. } => "" }
-    line.contains("clot") && line.trim().ends_with(" $mode")
+    line.contains("clot") && (line.trim().ends_with(" $mode") || mode == "tray" && line.contains(" tray "))
 }
 
 /// The open menu's process and which one it is, from the note it left.

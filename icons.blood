@@ -1,0 +1,54 @@
+/// The status icons of the top bar, made of square dots like the mark. Each one is its rows,
+/// top first, separated by spaces, with `#` for a dot.
+namespace clot
+
+const WIFI: str = ".#######. #.......# ..#####.. .#.....#. ...###... ......... ....#...."
+const WIRED: str = "...###... ...###... ....#.... .#######. .#.....#. ###...### ###...###"
+const BLUETOOTH: str = "...#... ...##.. .#.#.#. ..###.. ...#... ..###.. .#.#.#. ...##.. ...#..."
+const SPEAKER: str = "...#..... ..##..#.. ####...#. ####.#.#. ####...#. ..##..#.. ...#....."
+const MUTED: str = "...#..... ..##..... ####.#.#. ####..#.. ####.#.#. ..##..... ...#....."
+const BOLT: str = "..# .#. ### .#. #.."
+const POWER: str = "....#.... ..#.#.#.. .#..#..#. #...#...# #.......# #.......# .#.....#. ..#...#.. ...###..."
+
+const BATTERY_WIDTH: u32 = 22
+
+fn icon_width(art: str) -> u32 {
+    let width: u64 = 0
+    for row in art.split(" ") {
+        if row.len() > width { width = row.len() }
+    }
+    width.to_u32() * PITCH
+}
+
+/// Draws `art` from `x`, centered on the height of the bar.
+fn icon(x: u32, art: str, color: u32) needs { Bar } {
+    let rows = art.split(" ").len().to_u32()
+    icon_at(x, (HEIGHT - rows * PITCH) / 2, art, color)
+}
+
+/// Draws `art` with its top left corner at (`x`, `y`).
+fn icon_at(x: u32, y: u32, art: str, color: u32) needs { Bar } {
+    let rows = art.split(" ")
+    for r in 0..rows.len() {
+        let row = rows[r]
+        for c in 0..row.len() {
+            if row.byte(c) == '#' { Bar.rect(x + c.to_u32() * PITCH, y + r.to_u32() * PITCH, PITCH, PITCH, color) }
+        }
+    }
+}
+
+/// A battery filled to `percent`.
+fn battery_icon(x: u32, percent: u32, color: u32) needs { Bar } {
+    let y = (HEIGHT - 10) / 2
+    Bar.rect(x, y, 20, 10, color)
+    Bar.rect(x + 2, y + 2, 16, 6, BACKGROUND)
+    Bar.rect(x + 20, y + 3, 2, 4, color)
+    let full = if percent > 100 { 100u32 } else { percent }
+    Bar.rect(x + 3, y + 3, 14 * full / 100, 4, color)
+}
+
+test "icons are as wide as their longest row" {
+    assert icon_width(BLUETOOTH) == 7 * PITCH
+    assert icon_width(WIFI) == 9 * PITCH
+    assert icon_width(BOLT) == 3 * PITCH
+}

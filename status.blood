@@ -1,4 +1,4 @@
-/// What the right side of the bar shows: network, volume and battery.
+/// What the right side of the bar shows: network, Bluetooth, volume and battery.
 namespace clot
 
 /// Seconds between two readings.
@@ -6,8 +6,13 @@ const REFRESH: u32 = 5
 
 pub struct Status {
     net: str = ""
+    /// "45%", "muted", or empty with no sound server.
     volume: str = ""
+    /// Percent, or empty on a desktop machine.
     battery: str = ""
+    charging: bool = false
+    /// "off", "on", "connected", or empty with no adapter.
+    bluetooth: str = ""
     read_at: u32 = 0
     ready: bool = false
 }
@@ -20,7 +25,7 @@ fn volume_text(output: str) -> str {
     try {
         let level = std.num.parse_f64(parts[1])?
         let percent = (level * 100.0 + 0.5).to_u64()
-        "vol ${percent}%"
+        "${percent}%"
     } catch {
         std.Malformed { .. } => ""
     }
@@ -47,17 +52,14 @@ fn read_line(path: str) -> str needs { std.sys.Fs } {
     }
 }
 
-/// First battery found, or empty on a desktop machine.
-fn read_battery() -> str needs { std.sys.Fs } {
+/// Percent and whether it is charging, of the first battery found.
+fn read_battery() -> (str, bool) needs { std.sys.Fs } {
     for n in 0..4 {
         let dir = "/sys/class/power_supply/BAT$n"
         let capacity = read_line("$dir/capacity")
-        if !capacity.is_empty() {
-            let charging = read_line("$dir/status") == "Charging"
-            return if charging { "chg ${capacity}%" } else { "bat ${capacity}%" }
-        }
+        if !capacity.is_empty() { return (capacity, read_line("$dir/status") == "Charging") }
     }
-    ""
+    ("", false)
 }
 
 /// Wired and wireless interfaces only: bridges and tunnels do not count.
@@ -85,12 +87,45 @@ fn read_net() -> str needs { std.sys.Fs } {
     }
 }
 
+/// What `bluetoothctl <what> <which>` prints, or "" if it cannot say.
+fn bluetoothctl(what: str, which: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("bluetoothctl")
+    std.sys.arg(mut cmd, what)
+    if !which.is_empty() { std.sys.arg(mut cmd, which) }
+    std.sys.timeout(mut cmd, 500000000)
+    try {
+        std.sys.Process.run(cmd)?.stdout.clone()
+    } catch {
+        _ => ""
+    }
+}
+
+/// From what `show` and `devices Connected` print.
+fn bluetooth_state(show: str, connected: str) -> str {
+    if !show.contains("Powered:") { return "" }
+    if !show.contains("Powered: yes") { return "off" }
+    if connected.contains("Device ") { "connected" } else { "on" }
+}
+
+fn read_bluetooth() -> str needs { std.sys.Fs, std.sys.Process } {
+    // Without an adapter there is nothing to ask.
+    try {
+        if std.sys.Fs.list("/sys/class/bluetooth")?.is_empty() { return "" }
+    } catch {
+        _ => return ""
+    }
+    bluetooth_state(bluetoothctl("show", ""), bluetoothctl("devices", "Connected"))
+}
+
 fn refresh(mut status: Status, now: u32) needs { std.sys.Fs, std.sys.Process } {
     // `now` goes back to zero at midnight.
     if status.ready && now >= status.read_at && now - status.read_at < REFRESH { return }
     status.net = read_net()
     status.volume = read_volume()
-    status.battery = read_battery()
+    let battery = read_battery()
+    status.battery = battery.0.clone()
+    status.charging = battery.1
+    status.bluetooth = read_bluetooth()
     status.read_at = now
     status.ready = true
 }
@@ -110,8 +145,8 @@ fn change_volume(verb: str, amount: str) needs { std.sys.Process } {
 }
 
 test "reads the volume wpctl prints" {
-    assert volume_text("Volume: 0.45\n") == "vol 45%"
-    assert volume_text("Volume: 1.00\n") == "vol 100%"
+    assert volume_text("Volume: 0.45\n") == "45%"
+    assert volume_text("Volume: 1.00\n") == "100%"
     assert volume_text("Volume: 0.30 [MUTED]\n") == "muted"
     assert volume_text("") == ""
 }
@@ -121,4 +156,11 @@ test "only real network links count" {
     assert link_name("enp3s0") == "wired"
     assert link_name("docker0") == ""
     assert link_name("tailscale0") == ""
+}
+
+test "bluetooth is off, on, connected or not there" {
+    assert bluetooth_state("", "") == ""
+    assert bluetooth_state("Powered: no\n", "") == "off"
+    assert bluetooth_state("Powered: yes\n", "") == "on"
+    assert bluetooth_state("Powered: yes\n", "Device AA:BB:CC:00:11:22 Buds\n") == "connected"
 }

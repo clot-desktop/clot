@@ -1,4 +1,5 @@
-/// Top bar: buttons on the left, clock on the right.
+/// Top bar: buttons on the left; background apps, status and clock on
+/// the right.
 namespace clot
 
 extern service Bar {
@@ -17,6 +18,13 @@ extern service Bar {
     fn window_name(i: u32, mut out: [u8]) -> u32 = "bar_window_name"
     fn window_flags(i: u32) -> u32 = "bar_window_flags"
     fn window_click(i: u32) = "bar_window_click"
+    fn tray_count() -> u32 = "bar_tray_count"
+    fn tray_text(i: u32, field: u32, mut out: [u8]) -> u32 = "bar_tray_text"
+    fn tray_draw(i: u32, x: u32, y: u32, size: u32) -> u32 = "bar_tray_draw"
+    fn tray_activate(i: u32) -> u32 = "bar_tray_activate"
+    fn menu_load(service: [u8], path: [u8]) -> u32 = "bar_menu_load"
+    fn menu_id(i: u32) -> u32 = "bar_menu_id"
+    fn menu_label(i: u32, mut out: [u8]) -> u32 = "bar_menu_label"
     fn window_id(i: u32, mut out: [u8]) -> u32 = "bar_window_id"
     fn icon_load(path: [u8]) -> u32 = "bar_icon_load"
     fn icon_draw(id: u32, x: u32, y: u32, size: u32) = "bar_icon_draw"
@@ -32,6 +40,13 @@ struct State {
     first_end: u32
     second_end: u32
     third_end: u32
+    /// The background apps, `TRAY_WIDTH` each.
+    tray_start: u32 = 0
+    tray_end: u32 = 0
+    net_start: u32 = 0
+    net_end: u32 = 0
+    bluetooth_start: u32 = 0
+    bluetooth_end: u32 = 0
     volume_start: u32 = 0
     volume_end: u32 = 0
     power_start: u32 = 0
@@ -48,13 +63,23 @@ const EVENT_NOTE_GONE: u32 = 6
 const EVENT_TICK: u32 = 7
 const EVENT_WINDOWS: u32 = 8
 const EVENT_HOVER: u32 = 9
+const EVENT_TRAY: u32 = 10
+/// A right click; `EVENT_CLICK` is the left one.
+const EVENT_MENU: u32 = 11
 
 const HEIGHT: u32 = 30
 const PADDING: u32 = 12
+const TRAY_WIDTH: u32 = 28
+const TRAY_ICON: u32 = 18
+/// On each side of a status icon, and between it and its number.
+const STATUS_PADDING: u32 = 9
+const LABEL_GAP: u32 = 6
 // Palette in the style of the Blood projects: near black, blood red and grays.
 const BACKGROUND: u32 = 0x0a0a0a
 const FOREGROUND: u32 = 0xf2f2f2
 const DIM: u32 = 0x8a8a8a
+/// An icon of something that is off.
+const OFF: u32 = 0x484848
 const RULE: u32 = 0x262626
 const RED: u32 = 0xdc1f3a
 const MARK_DARK: u32 = 0x4b1a26
@@ -65,7 +90,8 @@ const MARK_SPARK: u32 = 0xfff3ec
 const DOTS: u32 = 9
 const PITCH: u32 = 2
 
-/// Which button is at `x`: 1 launcher, 2 terminal, 3 files, 4 volume, 5 power, 0 none.
+/// Which button is at `x`: 1 launcher, 2 terminal, 3 files, 4 volume, 5 power, 6 Bluetooth,
+/// 7 a background app, 8 the network, 0 none.
 fn button_at(s: State, x: u32) -> u32 {
     if x < s.first_end {
         1
@@ -73,6 +99,12 @@ fn button_at(s: State, x: u32) -> u32 {
         2
     } else if x < s.third_end {
         3
+    } else if x >= s.tray_start && x < s.tray_end {
+        7
+    } else if x >= s.bluetooth_start && x < s.bluetooth_end {
+        6
+    } else if x >= s.net_start && x < s.net_end {
+        8
     } else if x >= s.volume_start && x < s.volume_end {
         4
     } else if s.power_start > 0 && x >= s.power_start {
@@ -148,16 +180,95 @@ fn button(x: u32, label: str) -> u32 needs { Bar } {
     x + w
 }
 
-/// Draws `label` so that it ends at `right`, and returns where it starts.
-fn item(right: u32, label: str, color: u32) -> u32 needs { Bar } {
-    if label.is_empty() { return right }
-    let w = Bar.text_width(std.bytes.of_str(label)) + PADDING * 2
-    if right < w { return right }
-    let _ = Bar.text(right - w + PADDING, 0, std.bytes.of_str(label), color)
-    right - w
+/// Room for an icon `width` wide and its number, ending at `right`. Draws the number and
+/// returns where the room starts; the icon goes `STATUS_PADDING` after that.
+fn room(right: u32, width: u32, label: str) -> u32 needs { Bar } {
+    let text = if label.is_empty() { 0 } else { LABEL_GAP + Bar.text_width(std.bytes.of_str(label)) }
+    let all = width + text + STATUS_PADDING * 2
+    if right < all { return right }
+    if !label.is_empty() {
+        let _ = Bar.text(right - STATUS_PADDING - text + LABEL_GAP, 0, std.bytes.of_str(label), DIM)
+    }
+    right - all
 }
 
-fn draw(width: u32, seconds: u32, status: Status, config: Config, mut s: State) needs { Bar } {
+/// Power, clock and the status icons, from the right. Returns where they start.
+fn draw_status(width: u32, seconds: u32, status: Status, config: Config, mut s: State) -> u32 needs { Bar } {
+    s.power_start = room(width, icon_width(POWER), "")
+    icon(s.power_start + STATUS_PADDING, POWER, config.accent)
+
+    let time = clock_text(seconds)
+    let x = s.power_start - Bar.text_width(std.bytes.of_str(time)) - STATUS_PADDING * 2
+    let _ = Bar.text(x + STATUS_PADDING, 0, std.bytes.of_str(time), FOREGROUND)
+
+    if !status.battery.is_empty() {
+        let percent: u32 = 0
+        try {
+            percent = std.num.parse_u64(status.battery)?.to_u32()
+        } catch {
+            _ => {}
+        }
+        // A bolt goes before it while charging.
+        let bolt = if status.charging { icon_width(BOLT) + 2 } else { 0 }
+        x = room(x, bolt + BATTERY_WIDTH, "${status.battery}%")
+        if status.charging { icon(x + STATUS_PADDING, BOLT, FOREGROUND) }
+        let low = percent <= 15 && !status.charging
+        battery_icon(x + STATUS_PADDING + bolt, percent, if low { config.accent } else { DIM })
+    }
+
+    s.volume_end = x
+    if !status.volume.is_empty() {
+        let muted = status.volume == "muted"
+        let art = if muted { MUTED } else { SPEAKER }
+        x = room(x, icon_width(art), if muted { "" } else { status.volume })
+        icon(x + STATUS_PADDING, art, DIM)
+    }
+    s.volume_start = x
+
+    s.bluetooth_end = x
+    if !status.bluetooth.is_empty() {
+        x = room(x, icon_width(BLUETOOTH), "")
+        let color = if status.bluetooth == "connected" { FOREGROUND } else if status.bluetooth == "on" { DIM } else { OFF }
+        icon(x + STATUS_PADDING, BLUETOOTH, color)
+    }
+    s.bluetooth_start = x
+
+    s.net_end = x
+    if status.net == "offline" {
+        x = room(x, icon_width(WIFI), "offline")
+        icon(x + STATUS_PADDING, WIFI, OFF)
+    } else if !status.net.is_empty() {
+        let art = if status.net == "wired" { WIRED } else { WIFI }
+        x = room(x, icon_width(art), "")
+        icon(x + STATUS_PADDING, art, DIM)
+    }
+    s.net_start = x
+    x
+}
+
+/// An icon for each app in the background, ending at `right`.
+fn draw_tray(right: u32, home: str, mut known: Vec<Known>, mut s: State) needs { Bar } {
+    s.tray_end = right
+    s.tray_start = right
+    let count = Bar.tray_count()
+    if count == 0 || right < count * TRAY_WIDTH + s.third_end + PADDING { return }
+    s.tray_start = right - count * TRAY_WIDTH
+    Bar.rect(right - 1, 8, 1, HEIGHT - 16, RULE)
+    for i in 0..count {
+        let left = s.tray_start + i * TRAY_WIDTH + (TRAY_WIDTH - TRAY_ICON) / 2
+        let top = (HEIGHT - TRAY_ICON) / 2
+        if Bar.tray_draw(i, left, top, TRAY_ICON) == 0 {
+            let icon = tray_icon(mut known, tray_text(i, 0), tray_text(i, 1), home)
+            if icon != 0 {
+                Bar.icon_draw(icon, left, top, TRAY_ICON)
+            } else {
+                mark(left, (HEIGHT - DOTS * PITCH) / 2)
+            }
+        }
+    }
+}
+
+fn draw(width: u32, seconds: u32, status: Status, config: Config, home: str, mut known: Vec<Known>, mut s: State) needs { Bar } {
     Bar.rect(0, 0, width, HEIGHT, BACKGROUND)
     Bar.rect(0, HEIGHT - 1, width, 1, RULE)
     mark(PADDING, (HEIGHT - DOTS * PITCH) / 2)
@@ -166,12 +277,8 @@ fn draw(width: u32, seconds: u32, status: Status, config: Config, mut s: State) 
     s.first_end = after_mark + 8 + Bar.text_width(std.bytes.of_str("clot")) + PADDING
     s.second_end = button(s.first_end, "terminal")
     s.third_end = button(s.second_end, "files")
-    s.power_start = item(width, "power", config.accent)
-    let right = item(s.power_start, clock_text(seconds), FOREGROUND)
-    right = item(right, status.battery, DIM)
-    s.volume_end = right
-    s.volume_start = item(right, status.volume, DIM)
-    let _ = item(s.volume_start, status.net, DIM)
+    let status_start = draw_status(width, seconds, status, config, mut s)
+    draw_tray(status_start, home, mut known, mut s)
     Bar.commit()
 }
 
@@ -185,6 +292,15 @@ fn click(x: u32, s: State, config: Config, mut status: Status) needs { Bar, std.
         status.ready = false
     }
     if which == 5 { Bar.spawn_self(std.bytes.of_str("power")) }
+    if which == 7 {
+        let i = (x - s.tray_start) / TRAY_WIDTH
+        if Bar.tray_activate(i) == 1 { open_tray_menu(i) }
+    }
+}
+
+/// A right click: the menu of a background app.
+fn menu_click(x: u32, s: State) needs { Bar } {
+    if button_at(s, x) == 7 { open_tray_menu((x - s.tray_start) / TRAY_WIDTH) }
 }
 
 /// The wheel over the volume turns it up and down.
@@ -194,8 +310,10 @@ fn scroll(x: u32, up: bool, s: State, mut status: Status) needs { std.sys.Proces
     status.ready = false
 }
 
-fn run_bar(config: Config) -> u8 needs { Bar, std.sys.Fs, std.sys.Process } {
+fn run_bar(config: Config) -> u8 needs { Bar, std.sys.Fs, std.sys.Process, std.sys.Env } {
     if Bar.open(0, 0, HEIGHT) != 0 { return 1 }
+    let home = std.sys.Env.var("HOME") ?? ""
+    let known: Vec<Known> = []
     let s = State { first_end: 0, second_end: 0, third_end: 0 }
     let status = Status {}
     let value: u32 = 0
@@ -204,12 +322,18 @@ fn run_bar(config: Config) -> u8 needs { Bar, std.sys.Fs, std.sys.Process } {
         let event = Bar.next(mut value, mut extra)
         if event == EVENT_DRAW {
             refresh(mut status, extra)
-            draw(value, extra, status, config, mut s)
+            draw(value, extra, status, config, home, mut known, mut s)
         } else if event == EVENT_CLICK {
             click(value, s, config, mut status)
+        } else if event == EVENT_TRAY {
+            // The app has no window to bring up, only a menu.
+            open_tray_menu(value)
+        } else if event == EVENT_MENU {
+            menu_click(value, s)
         } else if event == EVENT_SCROLL {
             scroll(value, extra == 1, s, mut status)
-        } else if event != EVENT_KEY {
+        } else if event == EVENT_CLOSED {
+            // A change in the background apps only needs the drawing that follows.
             break
         }
         continue()
@@ -224,7 +348,13 @@ pub fn main() -> u8 {
             let args = std.os.args()
             let mode = if args.len() > 0 { args[0].clone() } else { "" }
             let config = load_config()
-            if mode == "launcher" || mode == "power" {
+            if mode == "tray" && args.len() == 3 {
+                provide { std.Unsafe } {
+                    provide { Os } {
+                        if toggle_menu("tray") { 0 } else { run_tray_menu(args[1], args[2], config) }
+                    }
+                }
+            } else if mode == "launcher" || mode == "power" {
                 provide { std.Unsafe } {
                     provide { Os } {
                         if toggle_menu(mode) {
@@ -277,4 +407,14 @@ test "each click lands on its button" {
     assert button_at(s, 620) == 4
     assert button_at(s, 660) == 0
     assert button_at(s, 950) == 5
+    s.tray_start = 252
+    s.tray_end = 308
+    s.bluetooth_start = 560
+    s.bluetooth_end = 600
+    assert button_at(s, 252) == 7
+    assert button_at(s, 308) == 0
+    assert button_at(s, 570) == 6
+    s.net_start = 520
+    s.net_end = 560
+    assert button_at(s, 540) == 8
 }

@@ -187,6 +187,15 @@ It needs a compositor that lists windows, which KWin does not. Run a headless la
 `WLR_BACKENDS=headless WLR_RENDERER=pixman labwc -C <empty dir>` with a private
 `XDG_RUNTIME_DIR`. Put `dock = always` in a temporary `HOME` to snapshot the open panel.
 
+## Testing the tray
+
+- The bar is the `StatusNotifierWatcher` (`tray.c`). Never call an app back while handling
+  its registration: it is waiting for the reply.
+- Test with a small Gio app that exports `/StatusNotifierItem` and a `dbusmenu`, inside the
+  private bus. Fake `bluetoothctl` and `wpctl` with scripts first on `PATH`, so tests leave
+  the real devices alone.
+
+
 ## Testing notifications
 
 Inside the `dbus-run-session` below, start `./clot notify`, then use `notify-send`.
