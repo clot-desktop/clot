@@ -1,10 +1,14 @@
 /// Can Clot drive the screen itself? Paints it red for five seconds through the kernel's
 /// DRM interface and puts it back. Run it from a text console (Ctrl+Alt+F3).
 /// `screen probe` only reads what is connected and changes nothing.
+/// `sudo ./screen input` moves a square with the mouse or touchpad until Escape.
 namespace screen
 
 extern service Sys {
-    fn open(path: std.ffi.CStr, flags: i32) -> i32 = "open"
+    fn open(path: u64, flags: i32) -> i32 = "open"
+    fn read(fd: i32, buffer: u64, count: u64) -> i64 = "read"
+    fn poll(fds: u64, count: u64, timeout_ms: i32) -> i32 = "poll"
+    fn time(address: u64) -> i64 = "time"
     fn ioctl(fd: i32, request: u64, argument: u64) -> i32 = "ioctl"
     fn malloc(size: u64) -> u64 = "malloc"
     fn mmap(addr: u64, len: u64, prot: i32, flags: i32, fd: i32, offset: u64) -> u64 = "mmap"
@@ -22,6 +26,7 @@ const SET_CRTC: u64 = 0xc06864a2
 const GET_ENCODER: u64 = 0xc01464a6
 const GET_CONNECTOR: u64 = 0xc05064a7
 const ADD_FB: u64 = 0xc01c64ae
+const DIRTY_FB: u64 = 0xc01864b1
 const REMOVE_FB: u64 = 0xc00464af
 const CREATE_DUMB: u64 = 0xc02064b2
 const MAP_DUMB: u64 = 0xc01064b3
@@ -107,10 +112,19 @@ fn find_output(card: i32) -> Option<Output> needs { Sys, std.Unsafe } {
     .None
 }
 
+/// `text` as a C string. Never freed: there are only a few.
+fn c_path(text: str) -> u64 needs { Sys, std.Unsafe } {
+    let at = Sys.malloc(text.len() + 1)
+    let out = std.ffi.MutPtr.from_raw<u8>(at)
+    for i in 0..text.len() { out.write_at(i, text.byte(i)) }
+    out.write_at(text.len(), 0)
+    at
+}
+
 /// Opens the first graphics card that has a screen plugged in.
 fn open_card() -> Option<(i32, Output)> needs { Sys, std.Unsafe } {
-    for path in [c"/dev/dri/card0", c"/dev/dri/card1", c"/dev/dri/card2"] {
-        let card = Sys.open(path, OPEN_FLAGS)
+    for path in ["/dev/dri/card0", "/dev/dri/card1", "/dev/dri/card2"] {
+        let card = Sys.open(c_path(path), OPEN_FLAGS)
         if card < 0 { continue }
         if find_output(card) is .Some(output) { return .Some((card, output)) }
         let _ = Sys.close(card)
@@ -133,19 +147,28 @@ fn show(card: i32, output: Output, fb: u32, mode: u64) -> bool needs { Sys, std.
 }
 
 /// Red with a dark frame, so it can not be mistaken for anything else.
+fn background(x: u32, y: u32, width: u32, height: u32) -> u32 {
+    if x < 40 || y < 40 || x + 40 >= width || y + 40 >= height { DARK } else { RED }
+}
+
 fn draw(pixels: u64, width: u32, height: u32, pitch: u32) needs { std.Unsafe } {
     let row_words = (pitch / 4).to_u64()
     for y in 0..height {
-        let edge_row = y < 40 || y + 40 >= height
-        for x in 0..width {
-            let color = if edge_row || x < 40 || x + 40 >= width { DARK } else { RED }
-            put(pixels, y.to_u64() * row_words + x.to_u64(), color)
-        }
+        for x in 0..width { put(pixels, y.to_u64() * row_words + x.to_u64(), background(x, y, width, height)) }
     }
 }
 
+/// Tells the driver that framebuffer `fb` changed. Without it a laptop panel that refreshes
+/// itself keeps showing the old picture. `request` is a zeroed `drm_mode_fb_dirty_cmd`;
+/// no rectangles means all of it.
+fn changed(card: i32, fb: u32, request: u64) needs { Sys, std.Unsafe } {
+    put(request, 0, fb)
+    // Drivers that have nothing to flush answer with an error, which is fine.
+    let _ = Sys.ioctl(card, DIRTY_FB, request)
+}
+
 /// Makes a framebuffer the size of the screen, shows it, waits and restores.
-fn paint(card: i32, output: Output) -> u8 needs { Sys, std.Unsafe, std.sys.Stdio } {
+fn paint(card: i32, output: Output, devices: Vec<i32>) -> u8 needs { Sys, std.Unsafe, std.sys.Stdio } {
     if Sys.ioctl(card, SET_MASTER, 0) != 0 {
         std.sys.Stdio.eprintln("the screen belongs to someone else: run this from a text console (Ctrl+Alt+F3)")
         return 1
@@ -184,8 +207,14 @@ fn paint(card: i32, output: Output) -> u8 needs { Sys, std.Unsafe, std.sys.Stdio
 
     let shown = show(card, output, fb, mode)
     if shown {
-        std.sys.Stdio.eprintln("painting $width x $height for five seconds")
-        let _ = Sys.sleep(5)
+        if devices.is_empty() {
+            std.sys.Stdio.eprintln("painting $width x $height for five seconds")
+            let _ = Sys.sleep(5)
+        } else {
+            std.sys.Stdio.eprintln("move the square; Escape leaves, and so does a minute")
+            let seen = follow(card, fb, devices, pixels, width, height, pitch)
+            std.sys.Stdio.eprintln("saw ${seen.0} key presses and ${seen.1} pointer moves")
+        }
         if had {
             if !show(card, output, get(before, 4), before + MODE_AT * 4) {
                 std.sys.Stdio.eprintln("could not restore: switch consoles with Ctrl+Alt+F1")
@@ -205,19 +234,157 @@ fn paint(card: i32, output: Output) -> u8 needs { Sys, std.Unsafe, std.sys.Stdio
     if shown { 0 } else { 6 }
 }
 
+// From <linux/input-event-codes.h>.
+const EV_KEY: u32 = 1
+const EV_REL: u32 = 2
+const EV_ABS: u32 = 3
+const KEY_ESC: u32 = 1
+const BTN_LEFT: u32 = 0x110
+const BTN_TOUCH: u32 = 0x14a
+const SQUARE: u32 = 40
+const WHITE: u32 = 0xf2f2f2
+/// `O_NONBLOCK | O_CLOEXEC`, for reading.
+const INPUT_FLAGS: i32 = 0x80800
+
+/// Every input device we are allowed to read.
+fn open_inputs() -> Vec<i32> needs { Sys, std.Unsafe } {
+    let devices: Vec<i32> = []
+    for i in 0..32 {
+        let fd = Sys.open(c_path("/dev/input/event$i"), INPUT_FLAGS)
+        if fd >= 0 { devices.push(fd) }
+    }
+    devices
+}
+
+/// Puts back what was under the square at (`x`, `y`).
+fn erase(pixels: u64, row_words: u64, x: u32, y: u32, width: u32, height: u32) needs { std.Unsafe } {
+    for dy in 0..SQUARE {
+        for dx in 0..SQUARE {
+            put(pixels, (y + dy).to_u64() * row_words + (x + dx).to_u64(), background(x + dx, y + dy, width, height))
+        }
+    }
+}
+
+fn square(pixels: u64, row_words: u64, x: u32, y: u32, color: u32) needs { std.Unsafe } {
+    for dy in 0..SQUARE {
+        for dx in 0..SQUARE { put(pixels, (y + dy).to_u64() * row_words + (x + dx).to_u64(), color) }
+    }
+}
+
+/// The square stays inside the dark frame's outer edge.
+fn moved(at: u32, by: i32, limit: u32) -> u32 {
+    let next = at.to_i32() + by
+    let most = (limit - SQUARE).to_i32()
+    if next < 0 { 0 } else if next > most { most.to_u32() } else { next.to_u32() }
+}
+
+/// The value of an event, which may be negative.
+fn signed(n: u32) -> i32 {
+    if n < 0x80000000 { n.to_i32() } else { -((0xffffffff - n).to_i32()) - 1 }
+}
+
+/// Where a finger was on a touchpad, to turn positions into movement.
+@derive(Copy)
+struct Finger { x: i32 = 0, y: i32 = 0, has_x: bool = false, has_y: bool = false }
+
+/// Moves the square until Escape or a minute. Returns how many keys and moves arrived.
+fn follow(card: i32, fb: u32, devices: Vec<i32>, pixels: u64, width: u32, height: u32, pitch: u32) -> (u32, u32) needs { Sys, std.Unsafe } {
+    let row_words = (pitch / 4).to_u64()
+    let count = devices.len()
+    let set = zeroed(count * 2)
+    let fingers: Vec<Finger> = []
+    for i in 0..count {
+        put(set, i * 2, devices[i].to_u32())
+        put(set, i * 2 + 1, 1)
+        fingers.push(Finger {})
+    }
+    // struct input_event: 16 bytes of time, type and code, value.
+    let event = zeroed(6)
+    let x = width / 2
+    let y = height / 2
+    let color = WHITE
+    let keys: u32 = 0
+    let moves: u32 = 0
+    square(pixels, row_words, x, y, color)
+    let dirty = zeroed(6)
+    changed(card, fb, dirty)
+    let ends = Sys.time(0) + 60
+    loop {
+        if Sys.time(0) >= ends { break }
+        if Sys.poll(set, count, 500) <= 0 { continue }
+        for i in 0..count {
+            loop {
+                if Sys.read(devices[i], event, 24) != 24 { break }
+                let kind = get(event, 4) % 65536
+                let code = get(event, 4) / 65536
+                let value = signed(get(event, 5))
+                let dx: i32 = 0
+                let dy: i32 = 0
+                if kind == EV_KEY {
+                    if code == KEY_ESC && value == 1 { return (keys + 1, moves) }
+                    // A finger lifting ends the movement: the next touch starts anywhere.
+                    if code == BTN_TOUCH && value == 0 { fingers[i] = Finger {} }
+                    if code == BTN_LEFT {
+                        color = if value == 1 { DARK } else { WHITE }
+                    } else if code < 256 && value == 1 {
+                        keys += 1
+                    }
+                } else if kind == EV_REL {
+                    if code == 0 { dx = value }
+                    if code == 1 { dy = value }
+                } else if kind == EV_ABS && code < 2 {
+                    let f = fingers[i]
+                    if code == 0 {
+                        if f.has_x { dx = value - f.x }
+                        f.x = value
+                        f.has_x = true
+                    } else {
+                        if f.has_y { dy = value - f.y }
+                        f.y = value
+                        f.has_y = true
+                    }
+                    fingers[i] = f
+                } else if kind == 0 {
+                    continue
+                }
+                if dx != 0 || dy != 0 { moves += 1 }
+                erase(pixels, row_words, x, y, width, height)
+                x = moved(x, dx, width)
+                y = moved(y, dy, height)
+                square(pixels, row_words, x, y, color)
+                continue()
+            }
+        }
+        // Once for everything that arrived together.
+        changed(card, fb, dirty)
+        continue()
+    }
+    (keys, moves)
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         provide { std.Unsafe } {
             provide { Sys } {
                 let args = std.os.args()
-                let probe = args.len() > 0 && args[0] == "probe"
+                let mode = if args.len() > 0 { args[0].clone() } else { "" }
+                let probe = mode == "probe"
                 let .Some(found) = open_card() else {
                     std.sys.Stdio.eprintln("no graphics card with a screen, or no permission")
                     return 1
                 }
                 let (card, output) = found
                 std.sys.Stdio.eprintln("screen ${output.width} x ${output.height}, connector ${output.connector}, pipe ${output.crtc}")
-                if probe { 0 } else { paint(card, output) }
+                if probe { return 0 }
+                let devices: Vec<i32> = []
+                if mode == "input" {
+                    devices = open_inputs()
+                    if devices.is_empty() {
+                        std.sys.Stdio.eprintln("no input device can be read: run it with sudo")
+                        return 1
+                    }
+                }
+                paint(card, output, devices)
             }
         }
     }
