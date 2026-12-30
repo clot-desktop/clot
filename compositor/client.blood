@@ -29,13 +29,15 @@ const TASK: u32 = 25
 const DATA_SOURCE: u32 = 26
 const DATA_DEVICE: u32 = 27
 const OFFER: u32 = 28
+const POINTER: u32 = 32
+const KEYBOARD: u32 = 33
 
 /// What we advertise; a global's name is its position here, from 1.
 const GLOBALS: [(str, u32, u32); 10] = [
     ("wl_compositor", 4, COMPOSITOR)
     ("wl_shm", 1, SHM)
     ("zwlr_layer_shell_v1", 1, LAYER_SHELL)
-    ("wl_seat", 1, SEAT)
+    ("wl_seat", 3, SEAT)
     ("wl_output", 2, OUTPUT)
     ("wl_subcompositor", 1, SUBCOMPOSITOR)
     ("xdg_wm_base", 1, WM_BASE)
@@ -62,8 +64,10 @@ struct Client {
     words: Vec<u32> = []
     fds: Vec<i32> = []
     surfaces: Vec<Surface> = []
-    pointer: u32 = 0
-    keyboard: u32 = 0
+    /// Its `wl_pointer`s and `wl_keyboard`s. An app may make several (Firefox does), and
+    /// each must hear everything.
+    pointers: Vec<u32> = []
+    keyboards: Vec<u32> = []
     /// Its task bar object, and the windows it was told about.
     manager: u32 = 0
     tasks: Vec<Task> = []
@@ -140,6 +144,14 @@ fn drop_client(mut c: Client) needs { Sys } {
     let _ = Sys.close(c.fd)
 }
 
+fn without(ids: [u32], gone: u32) -> Vec<u32> {
+    let kept: Vec<u32> = []
+    for id in ids {
+        if id != gone { kept.push(id) }
+    }
+    kept
+}
+
 /// Handles one request.
 fn request(mut c: Client, mut seat: Seat, s: Scratch, m: Message) needs { Sys, std.Unsafe } {
     let kind = c.kinds.lookup(m.object) ?? 0
@@ -155,12 +167,23 @@ fn request(mut c: Client, mut seat: Seat, s: Scratch, m: Message) needs { Sys, s
     } else if kind == REGISTRY && m.opcode == 0 {
         // name, interface string, version, new id: the id is the last word.
         let name = a[0].to_u64()
-        if name >= 1 && name <= GLOBALS.len() { bound(mut c, seat, GLOBALS[name - 1].2, a[a.len() - 1]) }
+        if name >= 1 && name <= GLOBALS.len() { bound(mut c, seat, GLOBALS[name - 1].2, a[a.len() - 1], a[a.len() - 2]) }
     } else if kind == SEAT && m.opcode == 0 {
-        c.pointer = a[0]
+        c.kinds.insert(a[0], POINTER)
+        c.pointers.push(a[0])
+        greet_pointer(mut c, seat, a[0])
     } else if kind == SEAT && m.opcode == 1 {
-        c.keyboard = a[0]
-        send_keymap(mut c, seat, s)
+        c.kinds.insert(a[0], KEYBOARD)
+        c.keyboards.push(a[0])
+        send_keymap(mut c, seat, s, a[0])
+        greet_keyboard(mut c, seat, a[0])
+    } else if kind == POINTER && m.opcode == 1 {
+        // release
+        c.pointers = without(c.pointers, m.object)
+        forget(mut c, m.object)
+    } else if kind == KEYBOARD && m.opcode == 0 {
+        c.keyboards = without(c.keyboards, m.object)
+        forget(mut c, m.object)
     } else if kind == COMPOSITOR && m.opcode == 0 {
         c.kinds.insert(a[0], SURFACE)
         c.surfaces.push(Surface { id: a[0], frames: [], pixels: [] })
@@ -345,12 +368,19 @@ fn request(mut c: Client, mut seat: Seat, s: Scratch, m: Message) needs { Sys, s
 }
 
 /// Sends what an object announces as soon as it is bound.
-fn bound(mut c: Client, seat: Seat, kind: u32, id: u32) {
+fn bound(mut c: Client, seat: Seat, kind: u32, id: u32, version: u32) needs { std.Unsafe } {
     c.kinds.insert(id, kind)
     if kind == SEAT {
         // Capabilities: pointer and, if the host has one, keyboard.
         let capabilities: u32 = if seat.keymap_fd >= 0 { 3 } else { 1 }
         message(mut c.out, id, 0, [capabilities])
+        // Since version 2 a seat has a name.
+        if version >= 2 {
+            let name = "seat0"
+            c.out.push_u32_le(id)
+            c.out.push_u32_le((8 + 4 + padded(name)) * 65536 + 1)
+            push_string(mut c.out, name)
+        }
     } else if kind == SHM {
         // ARGB8888 and XRGB8888.
         message(mut c.out, id, 0, [0])

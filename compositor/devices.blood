@@ -352,9 +352,9 @@ fn act(mut d: Desktop, keyboard: u64, action: Input) -> bool needs { Xkb, std.Un
         button(mut d.clients, mut d.seat, action.first, action.second)
     } else if action.kind == SCROLL {
         for c in mut d.clients {
-            if c.id == d.seat.pointer.client && c.pointer != 0 {
+            if c.id == d.seat.pointer.client {
                 // wl_pointer.axis(time, 0 down or 1 across, amount in fixed point)
-                message(mut c.out, c.pointer, 4, [action.time, action.second, action.first])
+                to_pointers(mut c, 4, [action.time, action.second, action.first])
             }
         }
     } else if action.kind == KEY {
@@ -372,8 +372,8 @@ fn key_input(mut d: Desktop, keyboard: u64, code: u32, state: u32) needs { Xkb, 
     if !(state == 1 && shortcut(mut d.clients, mut d.seat, code)) {
         d.seat.serial += 1
         for c in mut d.clients {
-            if c.id == d.seat.keys.client && c.keyboard != 0 {
-                message(mut c.out, c.keyboard, 3, [d.seat.serial, d.seat.time, code, state])
+            if c.id == d.seat.keys.client {
+                to_keyboards(mut c, 3, [d.seat.serial, d.seat.time, code, state])
             }
         }
     }
@@ -389,8 +389,8 @@ fn key_input(mut d: Desktop, keyboard: u64, code: u32, state: u32) needs { Xkb, 
         d.seat.locked = locked
         d.seat.group = group
         for c in mut d.clients {
-            if c.id == d.seat.keys.client && c.keyboard != 0 {
-                message(mut c.out, c.keyboard, 4, [d.seat.serial, depressed, latched, locked, group])
+            if c.id == d.seat.keys.client {
+                to_keyboards(mut c, 4, [d.seat.serial, depressed, latched, locked, group])
             }
         }
     }

@@ -188,6 +188,9 @@ which produces an `EVENT_TICK`.
 
 ## Input
 
+- An app may have several `wl_pointer`s and `wl_keyboard`s (Firefox, `libdecor`): send
+  every event to all of them.
+- Apps that use `libdecor` crash unless `wl_seat` is at least version 3.
 - Touchpads are followed finger by finger (`ABS_MT_*`); gestures are decided at
   `SYN_REPORT`. The kernel repeats only the values that change.
 - While a button is held the pointer stays with the surface that got the press.

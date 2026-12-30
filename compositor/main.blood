@@ -116,7 +116,7 @@ fn play(mut d: Desktop, script: Vec<u32>, step: u32) -> bool {
         d.seat.y = script[1] * 256
         pointer_moved(mut d.clients, mut d.seat)
         for c in mut d.clients {
-            if c.id == d.seat.pointer.client && c.pointer != 0 { message(mut c.out, c.pointer, 4, [d.seat.time, 0, script[2] * 256]) }
+            if c.id == d.seat.pointer.client { to_pointers(mut c, 4, [d.seat.time, 0, script[2] * 256]) }
         }
         return false
     }

@@ -55,12 +55,35 @@ struct Seat {
     group: u32 = 0
 }
 
-fn send_keymap(mut c: Client, seat: Seat, s: Scratch) needs { Sys, std.Unsafe } {
-    if seat.keymap_fd < 0 || c.keyboard == 0 { return }
+fn send_keymap(mut c: Client, seat: Seat, s: Scratch, keyboard: u32) needs { Sys, std.Unsafe } {
+    if seat.keymap_fd < 0 { return }
     // What is already queued must arrive first.
     flush_client(mut c)
-    let words: Vec<u32> = [c.keyboard, 16 * 65536, 1, seat.keymap_size]
+    let words: Vec<u32> = [keyboard, 16 * 65536, 1, seat.keymap_size]
     if !send_with_fd(c.fd, s, words.view_of(), seat.keymap_fd) { c.alive = false }
+}
+
+/// One event for every pointer of an app.
+fn to_pointers(mut c: Client, opcode: u32, args: [u32]) {
+    for i in 0..c.pointers.len() { message(mut c.out, c.pointers[i], opcode, args) }
+}
+
+/// The same for its keyboards.
+fn to_keyboards(mut c: Client, opcode: u32, args: [u32]) {
+    for i in 0..c.keyboards.len() { message(mut c.out, c.keyboards[i], opcode, args) }
+}
+
+/// A pointer made while the app already has it is told where it is.
+fn greet_pointer(mut c: Client, seat: Seat, pointer: u32) {
+    if seat.pointer.client != c.id { return }
+    let (x, y) = local(c, seat.pointer.surface, seat)
+    message(mut c.out, pointer, 0, [seat.serial, seat.pointer.surface, x, y])
+}
+
+fn greet_keyboard(mut c: Client, seat: Seat, keyboard: u32) {
+    if seat.keys.client != c.id { return }
+    message(mut c.out, keyboard, 1, [seat.serial, seat.keys.surface, 0])
+    message(mut c.out, keyboard, 4, [seat.serial, seat.depressed, seat.latched, seat.locked, seat.group])
 }
 
 fn hit(sf: Surface, x: u32, y: u32) -> bool {
@@ -383,16 +406,15 @@ fn pointer_moved(mut clients: Vec<Client>, mut seat: Seat) {
     let changed = target != seat.pointer
     seat.serial += 1
     for c in mut clients {
-        if c.pointer == 0 { continue }
         if changed && c.id == seat.pointer.client {
-            message(mut c.out, c.pointer, 1, [seat.serial, seat.pointer.surface])
+            to_pointers(mut c, 1, [seat.serial, seat.pointer.surface])
         }
         if c.id == target.client {
             let (x, y) = local(c, target.surface, seat)
             if changed {
-                message(mut c.out, c.pointer, 0, [seat.serial, target.surface, x, y])
+                to_pointers(mut c, 0, [seat.serial, target.surface, x, y])
             } else {
-                message(mut c.out, c.pointer, 2, [seat.time, x, y])
+                to_pointers(mut c, 2, [seat.time, x, y])
             }
         }
     }
@@ -404,14 +426,13 @@ fn focus_keyboard(mut clients: Vec<Client>, mut seat: Seat) {
     if target == seat.keys { return }
     seat.serial += 1
     for c in mut clients {
-        if c.keyboard == 0 { continue }
         if c.id == seat.keys.client {
-            message(mut c.out, c.keyboard, 2, [seat.serial, seat.keys.surface])
+            to_keyboards(mut c, 2, [seat.serial, seat.keys.surface])
         }
         if c.id == target.client {
             // enter(serial, surface, keys held: an empty array), then the modifiers.
-            message(mut c.out, c.keyboard, 1, [seat.serial, target.surface, 0])
-            message(mut c.out, c.keyboard, 4, [seat.serial, seat.depressed, seat.latched, seat.locked, seat.group])
+            to_keyboards(mut c, 1, [seat.serial, target.surface, 0])
+            to_keyboards(mut c, 4, [seat.serial, seat.depressed, seat.latched, seat.locked, seat.group])
         }
     }
     seat.keys = target
@@ -480,8 +501,8 @@ fn button(mut clients: Vec<Client>, mut seat: Seat, code: u32, state: u32) {
         }
     }
     for c in mut clients {
-        if c.id == seat.pointer.client && c.pointer != 0 {
-            message(mut c.out, c.pointer, 3, [seat.serial, seat.time, code, state])
+        if c.id == seat.pointer.client {
+            to_pointers(mut c, 3, [seat.serial, seat.time, code, state])
         }
     }
     if state == 1 {
@@ -557,8 +578,8 @@ fn input(mut clients: Vec<Client>, mut seat: Seat, mut fds: Vec<i32>, s: Scratch
             button(mut clients, mut seat, a[2], a[3])
         } else if m.opcode == 4 {
             for c in mut clients {
-                if c.id == seat.pointer.client && c.pointer != 0 {
-                    message(mut c.out, c.pointer, 4, [a[0], a[1], a[2]])
+                if c.id == seat.pointer.client {
+                    to_pointers(mut c, 4, [a[0], a[1], a[2]])
                 }
             }
         }
@@ -573,13 +594,15 @@ fn input(mut clients: Vec<Client>, mut seat: Seat, mut fds: Vec<i32>, s: Scratch
         let rest: Vec<i32> = []
         for i in 1..fds.len() { rest.push(fds[i]) }
         fds = rest
-        for c in mut clients { send_keymap(mut c, seat, s) }
+        for c in mut clients {
+            for i in 0..c.keyboards.len() { send_keymap(mut c, seat, s, c.keyboards[i]) }
+        }
     } else if m.opcode == 3 {
         if a[3] == 1 && shortcut(mut clients, mut seat, a[2]) { return }
         seat.serial += 1
         for c in mut clients {
-            if c.id == seat.keys.client && c.keyboard != 0 {
-                message(mut c.out, c.keyboard, 3, [seat.serial, a[1], a[2], a[3]])
+            if c.id == seat.keys.client {
+                to_keyboards(mut c, 3, [seat.serial, a[1], a[2], a[3]])
             }
         }
     } else if m.opcode == 4 {
@@ -588,8 +611,8 @@ fn input(mut clients: Vec<Client>, mut seat: Seat, mut fds: Vec<i32>, s: Scratch
         seat.locked = a[3]
         seat.group = a[4]
         for c in mut clients {
-            if c.id == seat.keys.client && c.keyboard != 0 {
-                message(mut c.out, c.keyboard, 4, [a[0], a[1], a[2], a[3], a[4]])
+            if c.id == seat.keys.client {
+                to_keyboards(mut c, 4, [a[0], a[1], a[2], a[3], a[4]])
             }
         }
     }
@@ -673,4 +696,14 @@ test "super shortcuts ask for the parts of the desktop" {
     assert !shortcut(mut clients, mut seat, 30)
     seat.depressed = 65
     assert shortcut(mut clients, mut seat, 18) && seat.leaving
+}
+
+test "every pointer of an app hears the pointer" {
+    let c = Client { id: 7, fd: -1, out: std.bytes.Bytes.new() }
+    c.pointers.push(5)
+    c.pointers.push(9)
+    // wl_pointer.button: a header and four words each.
+    to_pointers(mut c, 3, [1, 2, 0x110, 1])
+    assert c.out.len() == 48
+    assert c.out.view_of()[0] == 5 && c.out.view_of()[24] == 9
 }

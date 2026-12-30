@@ -160,9 +160,9 @@ fn window_action(mut clients: Vec<Client>, mut seat: Seat, action: Action) {
         let target = Target { client: c.id, surface: surface }
         if action.kind == MOVE || action.kind == RESIZE {
             // The press was on the app, which will not see it end: take the pointer away.
-            if c.pointer != 0 && seat.pointer == target {
+            if seat.pointer == target {
                 seat.serial += 1
-                message(mut c.out, c.pointer, 1, [seat.serial, surface])
+                to_pointers(mut c, 1, [seat.serial, surface])
                 seat.pointer = Target { client: 0, surface: 0 }
             }
             seat.held = 0
