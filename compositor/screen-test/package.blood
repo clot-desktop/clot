@@ -1,5 +1,7 @@
 Package {
     name: "screen"
     entry: "screen.main"
-    ffi: Ffi { symbols: ["open", "ioctl", "malloc", "mmap", "munmap", "close", "sleep", "poll", "read", "time"] }
+    ffi: Ffi { symbols: ["open", "ioctl", "malloc", "mmap", "munmap", "close", "sleep", "poll", "read", "time", "dup", "alarm", "sd_bus_*"]
+        linux: Link { libs: ["systemd"] }
+    }
 }

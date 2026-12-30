@@ -1,0 +1,247 @@
+/// The same test without root: logind hands us the devices and tells us when the console
+/// is switched away. `screen session`, from a text console.
+namespace screen
+
+// libsystemd's sd-bus. The C functions take variable arguments; each is declared once with
+// as many as the longest call needs, and shorter calls pass extra ones that are ignored.
+extern service Bus {
+    fn open_system(bus: u64) -> i32 = "sd_bus_open_system"
+    fn call(bus: u64, destination: std.ffi.CStr, path: std.ffi.CStr, interface: std.ffi.CStr, member: std.ffi.CStr, error: u64, reply: u64, types: std.ffi.CStr, first: u32, second: u32) -> i32 = "sd_bus_call_method"
+    fn read(message: u64, types: std.ffi.CStr, first: u64, second: u64, third: u64) -> i32 = "sd_bus_message_read"
+    fn is_signal(message: u64, interface: std.ffi.CStr, member: std.ffi.CStr) -> i32 = "sd_bus_message_is_signal"
+    fn process(bus: u64, message: u64) -> i32 = "sd_bus_process"
+    fn descriptor(bus: u64) -> i32 = "sd_bus_get_fd"
+    fn release(message: u64) -> u64 = "sd_bus_message_unref"
+    fn disconnect(bus: u64) -> u64 = "sd_bus_flush_close_unref"
+}
+
+extern service Process {
+    fn duplicate(fd: i32) -> i32 = "dup"
+    /// Kills us after this many seconds, whatever we are doing. logind then gives the
+    /// console back.
+    fn alarm(seconds: u32) -> u32 = "alarm"
+}
+
+const DRM_MAJOR: u32 = 226
+const INPUT_MAJOR: u32 = 13
+/// `/dev/input/eventN` has minor 64 + N.
+const INPUT_MINOR: u32 = 64
+const KEY_LEFTCTRL: u32 = 29
+const KEY_RIGHTCTRL: u32 = 97
+const KEY_LEFTALT: u32 = 56
+const KEY_RIGHTALT: u32 = 100
+
+/// A device lent to us by logind.
+@derive(Copy)
+struct Device { major: u32, minor: u32, fd: i32, finger: Finger = Finger {} }
+
+/// Our connection, a zeroed slot for the replies and another for values read from them.
+@derive(Copy)
+struct Login { bus: u64, reply: u64, values: u64 }
+
+fn pointer_at(slot: u64) -> u64 needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u64>(slot).read_at(0)
+}
+
+/// A call on our session. Negative is an errno.
+fn session_call(login: Login, member: std.ffi.CStr, types: std.ffi.CStr, first: u32, second: u32, reply: u64) -> i32 needs { Bus } {
+    Bus.call(login.bus, c"org.freedesktop.login1", c"/org/freedesktop/login1/session/auto", c"org.freedesktop.login1.Session", member, 0, reply, types, first, second)
+}
+
+/// Borrows a device. The descriptor, or -1.
+fn take(login: Login, major: u32, minor: u32) -> i32 needs { Bus, Process, std.Unsafe } {
+    put_long(login.reply, 0, 0)
+    if session_call(login, c"TakeDevice", c"uu", major, minor, login.reply) < 0 { return -1 }
+    let message = pointer_at(login.reply)
+    // (descriptor, whether it starts paused). The message owns the descriptor.
+    let ok = Bus.read(message, c"hb", login.values, login.values + 4, 0) >= 0
+    let fd = if ok { Process.duplicate(get(login.values, 0).to_i32()) } else { -1 }
+    let _ = Bus.release(message)
+    fd
+}
+
+fn connect() -> Option<Login> needs { Sys, Bus, std.Unsafe, std.sys.Stdio } {
+    let slot = zeroed(2)
+    if Bus.open_system(slot) < 0 { return .None }
+    let login = Login { bus: pointer_at(slot), reply: zeroed(2), values: zeroed(16) }
+    let result = session_call(login, c"TakeControl", c"b", 0, 0, 0)
+    if result < 0 {
+        std.sys.Stdio.eprintln("logind refused the session (error ${-result}): run this from a text console")
+        return .None
+    }
+    .Some(login)
+}
+
+/// What the loop keeps track of.
+struct State {
+    /// The screen is ours right now; false while another console is shown.
+    visible: bool = true
+    control: bool = false
+    alt: bool = false
+    x: u32
+    y: u32
+    color: u32 = 0xf2f2f2
+    moves: u32 = 0
+    switches: u32 = 0
+}
+
+/// Handles one message from logind.
+fn device_signal(login: Login, message: u64, card: Device, output: Output, picture: Picture, mut state: State, mut inputs: Vec<Device>) needs { Sys, Bus, Process, std.Unsafe } {
+    let interface = c"org.freedesktop.login1.Session"
+    if Bus.is_signal(message, interface, c"PauseDevice") > 0 {
+        // (major, minor, "pause", "force" or "gone")
+        if Bus.read(message, c"uus", login.values, login.values + 4, login.values + 8) < 0 { return }
+        let major = get(login.values, 0)
+        let minor = get(login.values, 1)
+        let kind = std.ffi.MutPtr.from_raw<u64>(login.values).read_at(1)
+        if major == DRM_MAJOR { state.visible = false }
+        // Only a polite "pause" waits for an answer.
+        if std.ffi.MutPtr.from_raw<u8>(kind).read_at(0) == 'p' {
+            let _ = session_call(login, c"PauseDeviceComplete", c"uu", major, minor, 0)
+        }
+    } else if Bus.is_signal(message, interface, c"ResumeDevice") > 0 {
+        // (major, minor, a new descriptor)
+        if Bus.read(message, c"uuh", login.values, login.values + 4, login.values + 8) < 0 { return }
+        let major = get(login.values, 0)
+        let minor = get(login.values, 1)
+        if major == DRM_MAJOR {
+            // Same descriptor as before, which is allowed to draw again.
+            state.visible = true
+            state.control = false
+            state.alt = false
+            let _ = show(card.fd, output, picture.fb, picture.mode)
+            changed(card.fd, picture.fb, login.values + 16)
+        } else {
+            let fd = Process.duplicate(get(login.values, 2).to_i32())
+            for i in 0..inputs.len() {
+                let d = inputs[i]
+                if d.major == major && d.minor == minor {
+                    let _ = Sys.close(d.fd)
+                    inputs[i] = Device { major: major, minor: minor, fd: fd }
+                }
+            }
+        }
+    }
+}
+
+/// Handles everything logind has sent. False if the bus is gone.
+fn serve_bus(login: Login, slot: u64, card: Device, output: Output, picture: Picture, mut state: State, mut inputs: Vec<Device>) -> bool needs { Sys, Bus, Process, std.Unsafe } {
+    loop {
+        put_long(slot, 0, 0)
+        let result = Bus.process(login.bus, slot)
+        if result < 0 { return false }
+        let message = pointer_at(slot)
+        if message != 0 {
+            device_signal(login, message, card, output, picture, mut state, mut inputs)
+            let _ = Bus.release(message)
+        }
+        if result == 0 { break }
+        continue()
+    }
+    true
+}
+
+/// Moves the square until Escape; Ctrl+Alt+F1..F10 switch console.
+fn run(login: Login, card: Device, output: Output, picture: Picture, mut inputs: Vec<Device>) needs { Sys, Bus, Process, std.Unsafe, std.sys.Stdio } {
+    let row_words = (picture.pitch / 4).to_u64()
+    let width = picture.width
+    let height = picture.height
+    let state = State { x: width / 2, y: height / 2 }
+    let set = zeroed((inputs.len() + 1) * 2)
+    let event = zeroed(6)
+    let slot = zeroed(2)
+    square(picture.pixels, row_words, state.x, state.y, state.color)
+    changed(card.fd, picture.fb, login.values + 16)
+    loop {
+        if !serve_bus(login, slot, card, output, picture, mut state, mut inputs) { break }
+        put(set, 0, Bus.descriptor(login.bus).to_u32())
+        put(set, 1, 1)
+        for i in 0..inputs.len() {
+            // A paused device only reports an error; poll skips negative descriptors.
+            put(set, (i + 1) * 2, if state.visible { inputs[i].fd.to_u32() } else { 0xffffffff })
+            put(set, (i + 1) * 2 + 1, 1)
+        }
+        if Sys.poll(set, inputs.len() + 1, 1000) <= 0 { continue }
+        if !state.visible { continue }
+        for i in 0..inputs.len() {
+            loop {
+                if Sys.read(inputs[i].fd, event, 24) != 24 { break }
+                let kind = get(event, 4) % 65536
+                let code = get(event, 4) / 65536
+                let value = signed(get(event, 5))
+                if kind == EV_KEY {
+                    if code == KEY_LEFTCTRL || code == KEY_RIGHTCTRL { state.control = value != 0 }
+                    if code == KEY_LEFTALT || code == KEY_RIGHTALT { state.alt = value != 0 }
+                    if code == KEY_ESC && value == 1 {
+                        std.sys.Stdio.eprintln("${state.moves} pointer moves, ${state.switches} console switches")
+                        return
+                    }
+                    // F1 to F10 are consecutive codes from 59.
+                    if state.control && state.alt && value == 1 && code >= 59 && code <= 68 {
+                        state.switches += 1
+                        let _ = Bus.call(login.bus, c"org.freedesktop.login1", c"/org/freedesktop/login1/seat/self", c"org.freedesktop.login1.Seat", c"SwitchTo", 0, 0, c"u", code - 58, 0)
+                    }
+                    if code == BTN_LEFT { state.color = if value == 1 { DARK } else { WHITE } }
+                }
+                let finger = inputs[i].finger
+                let (dx, dy) = motion(kind, code, value, mut finger)
+                inputs[i] = Device { major: inputs[i].major, minor: inputs[i].minor, fd: inputs[i].fd, finger: finger }
+                if dx != 0 || dy != 0 { state.moves += 1 }
+                if kind != 0 {
+                    erase(picture.pixels, row_words, state.x, state.y, width, height)
+                    state.x = moved(state.x, dx, width)
+                    state.y = moved(state.y, dy, height)
+                    square(picture.pixels, row_words, state.x, state.y, state.color)
+                }
+                continue()
+            }
+        }
+        changed(card.fd, picture.fb, login.values + 16)
+        continue()
+    }
+}
+
+fn session_test() -> u8 needs { Sys, Bus, Process, std.Unsafe, std.sys.Stdio } {
+    // Whatever goes wrong, the console comes back after a minute.
+    let _ = Process.alarm(60)
+    let .Some(login) = connect() else { return 1 }
+    let card = Device { major: DRM_MAJOR, minor: 0, fd: -1 }
+    let found: Option<Output> = .None
+    for minor in 0..3 {
+        let number: u32 = minor.to_u32()
+        let fd = take(login, DRM_MAJOR, number)
+        if fd < 0 { continue }
+        if find_output(fd) is .Some(output) {
+            card = Device { major: DRM_MAJOR, minor: number, fd: fd }
+            found = .Some(output)
+            break
+        }
+        let _ = Sys.close(fd)
+        let _ = session_call(login, c"ReleaseDevice", c"uu", DRM_MAJOR, number, 0)
+    }
+    let .Some(output) = found else {
+        std.sys.Stdio.eprintln("logind did not give us a graphics card with a screen")
+        return 2
+    }
+    let inputs: Vec<Device> = []
+    for i in 0..32 {
+        let minor: u32 = INPUT_MINOR + i.to_u32()
+        let fd = take(login, INPUT_MAJOR, minor)
+        if fd >= 0 { inputs.push(Device { major: INPUT_MAJOR, minor: minor, fd: fd }) }
+    }
+    if inputs.is_empty() {
+        std.sys.Stdio.eprintln("logind did not give us any input device")
+        return 3
+    }
+    let before = current(card.fd, output)
+    let .Some(picture) = make_picture(card.fd, output, before) else { return 4 }
+    if !show(card.fd, output, picture.fb, picture.mode) {
+        std.sys.Stdio.eprintln("the kernel refused to show the picture")
+        return 5
+    }
+    std.sys.Stdio.eprintln("Escape leaves; Ctrl+Alt+F1..F10 switch console")
+    run(login, card, output, picture, mut inputs)
+    if before.had { let _ = show(card.fd, output, before.fb, before.mode) }
+    let _ = Bus.disconnect(login.bus)
+    0
+}

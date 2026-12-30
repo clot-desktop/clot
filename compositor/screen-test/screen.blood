@@ -2,6 +2,7 @@
 /// DRM interface and puts it back. Run it from a text console (Ctrl+Alt+F3).
 /// `screen probe` only reads what is connected and changes nothing.
 /// `sudo ./screen input` moves a square with the mouse or touchpad until Escape.
+/// `./screen session` does the same without root, through logind (session.blood).
 namespace screen
 
 extern service Sys {
@@ -167,25 +168,30 @@ fn changed(card: i32, fb: u32, request: u64) needs { Sys, std.Unsafe } {
     let _ = Sys.ioctl(card, DIRTY_FB, request)
 }
 
-/// Makes a framebuffer the size of the screen, shows it, waits and restores.
-fn paint(card: i32, output: Output, devices: Vec<i32>) -> u8 needs { Sys, std.Unsafe, std.sys.Stdio } {
-    if Sys.ioctl(card, SET_MASTER, 0) != 0 {
-        std.sys.Stdio.eprintln("the screen belongs to someone else: run this from a text console (Ctrl+Alt+F3)")
-        return 1
-    }
-    // What is on the screen now, to put it back.
-    let before = zeroed(CRTC_WORDS)
-    put(before, 3, output.crtc)
-    let had = Sys.ioctl(card, GET_CRTC, before) == 0 && get(before, 8) != 0
-    // Keep the current resolution if there is one, else the screen's preferred mode.
-    let mode = if had { before + MODE_AT * 4 } else { output.modes }
-    let (width, height) = mode_size(mode)
+/// What was on the screen before us, to put it back.
+@derive(Copy)
+struct Before { had: bool, fb: u32, mode: u64 }
 
+/// Our framebuffer, and the mode to show it with.
+@derive(Copy)
+struct Picture { fb: u32, handle: u32, pixels: u64, size: u64, width: u32, height: u32, pitch: u32, mode: u64 }
+
+fn current(card: i32, output: Output) -> Before needs { Sys, std.Unsafe } {
+    let state = zeroed(CRTC_WORDS)
+    put(state, 3, output.crtc)
+    let had = Sys.ioctl(card, GET_CRTC, state) == 0 && get(state, 8) != 0
+    Before { had: had, fb: get(state, 4), mode: state + MODE_AT * 4 }
+}
+
+/// A painted framebuffer the size of the screen, keeping the resolution in use if any.
+fn make_picture(card: i32, output: Output, before: Before) -> Option<Picture> needs { Sys, std.Unsafe } {
+    let mode = if before.had { before.mode } else { output.modes }
+    let (width, height) = mode_size(mode)
     let dumb = zeroed(8)
     put(dumb, 0, height)
     put(dumb, 1, width)
     put(dumb, 2, 32)
-    if Sys.ioctl(card, CREATE_DUMB, dumb) != 0 { return 2 }
+    if Sys.ioctl(card, CREATE_DUMB, dumb) != 0 { return .None }
     let handle = get(dumb, 4)
     let pitch = get(dumb, 5)
     let size = std.ffi.MutPtr.from_raw<u64>(dumb).read_at(3)
@@ -196,39 +202,48 @@ fn paint(card: i32, output: Output, devices: Vec<i32>) -> u8 needs { Sys, std.Un
     put(framebuffer, 4, 32)
     put(framebuffer, 5, 24)
     put(framebuffer, 6, handle)
-    if Sys.ioctl(card, ADD_FB, framebuffer) != 0 { return 3 }
-    let fb = get(framebuffer, 0)
+    if Sys.ioctl(card, ADD_FB, framebuffer) != 0 { return .None }
     let map = zeroed(4)
     put(map, 0, handle)
-    if Sys.ioctl(card, MAP_DUMB, map) != 0 { return 4 }
+    if Sys.ioctl(card, MAP_DUMB, map) != 0 { return .None }
     let pixels = Sys.mmap(0, size, 3, 1, card, std.ffi.MutPtr.from_raw<u64>(map).read_at(1))
-    if pixels == 0xffffffffffffffff { return 5 }
+    if pixels == 0xffffffffffffffff { return .None }
     draw(pixels, width, height, pitch)
+    .Some(Picture { fb: get(framebuffer, 0), handle: handle, pixels: pixels, size: size, width: width, height: height, pitch: pitch, mode: mode })
+}
 
-    let shown = show(card, output, fb, mode)
+/// Shows the picture, waits and restores.
+fn paint(card: i32, output: Output, devices: Vec<i32>) -> u8 needs { Sys, std.Unsafe, std.sys.Stdio } {
+    if Sys.ioctl(card, SET_MASTER, 0) != 0 {
+        std.sys.Stdio.eprintln("the screen belongs to someone else: run this from a text console (Ctrl+Alt+F3)")
+        return 1
+    }
+    let before = current(card, output)
+    let .Some(picture) = make_picture(card, output, before) else { return 2 }
+    let shown = show(card, output, picture.fb, picture.mode)
     if shown {
         if devices.is_empty() {
-            std.sys.Stdio.eprintln("painting $width x $height for five seconds")
+            std.sys.Stdio.eprintln("painting ${picture.width} x ${picture.height} for five seconds")
             let _ = Sys.sleep(5)
         } else {
             std.sys.Stdio.eprintln("move the square; Escape leaves, and so does a minute")
-            let seen = follow(card, fb, devices, pixels, width, height, pitch)
+            let seen = follow(card, picture.fb, devices, picture.pixels, picture.width, picture.height, picture.pitch)
             std.sys.Stdio.eprintln("saw ${seen.0} key presses and ${seen.1} pointer moves")
         }
-        if had {
-            if !show(card, output, get(before, 4), before + MODE_AT * 4) {
+        if before.had {
+            if !show(card, output, before.fb, before.mode) {
                 std.sys.Stdio.eprintln("could not restore: switch consoles with Ctrl+Alt+F1")
             }
         }
     } else {
         std.sys.Stdio.eprintln("the kernel refused to show the picture")
     }
-    let _ = Sys.munmap(pixels, size)
+    let _ = Sys.munmap(picture.pixels, picture.size)
     let id = zeroed(1)
-    put(id, 0, fb)
+    put(id, 0, picture.fb)
     let _ = Sys.ioctl(card, REMOVE_FB, id)
     let gem = zeroed(1)
-    put(gem, 0, handle)
+    put(gem, 0, picture.handle)
     let _ = Sys.ioctl(card, DESTROY_DUMB, gem)
     let _ = Sys.ioctl(card, DROP_MASTER, 0)
     if shown { 0 } else { 6 }
@@ -287,6 +302,28 @@ fn signed(n: u32) -> i32 {
 @derive(Copy)
 struct Finger { x: i32 = 0, y: i32 = 0, has_x: bool = false, has_y: bool = false }
 
+/// How far an event moves the pointer: a mouse says it, a touchpad says where the finger is.
+fn motion(kind: u32, code: u32, value: i32, mut f: Finger) -> (i32, i32) {
+    let dx: i32 = 0
+    let dy: i32 = 0
+    // A finger lifting ends the movement: the next touch starts anywhere.
+    if kind == EV_KEY && code == BTN_TOUCH && value == 0 {
+        f = Finger {}
+    } else if kind == EV_REL {
+        if code == 0 { dx = value }
+        if code == 1 { dy = value }
+    } else if kind == EV_ABS && code == 0 {
+        if f.has_x { dx = value - f.x }
+        f.x = value
+        f.has_x = true
+    } else if kind == EV_ABS && code == 1 {
+        if f.has_y { dy = value - f.y }
+        f.y = value
+        f.has_y = true
+    }
+    (dx, dy)
+}
+
 /// Moves the square until Escape or a minute. Returns how many keys and moves arrived.
 fn follow(card: i32, fb: u32, devices: Vec<i32>, pixels: u64, width: u32, height: u32, pitch: u32) -> (u32, u32) needs { Sys, std.Unsafe } {
     let row_words = (pitch / 4).to_u64()
@@ -318,35 +355,18 @@ fn follow(card: i32, fb: u32, devices: Vec<i32>, pixels: u64, width: u32, height
                 let kind = get(event, 4) % 65536
                 let code = get(event, 4) / 65536
                 let value = signed(get(event, 5))
-                let dx: i32 = 0
-                let dy: i32 = 0
                 if kind == EV_KEY {
                     if code == KEY_ESC && value == 1 { return (keys + 1, moves) }
-                    // A finger lifting ends the movement: the next touch starts anywhere.
-                    if code == BTN_TOUCH && value == 0 { fingers[i] = Finger {} }
                     if code == BTN_LEFT {
                         color = if value == 1 { DARK } else { WHITE }
                     } else if code < 256 && value == 1 {
                         keys += 1
                     }
-                } else if kind == EV_REL {
-                    if code == 0 { dx = value }
-                    if code == 1 { dy = value }
-                } else if kind == EV_ABS && code < 2 {
-                    let f = fingers[i]
-                    if code == 0 {
-                        if f.has_x { dx = value - f.x }
-                        f.x = value
-                        f.has_x = true
-                    } else {
-                        if f.has_y { dy = value - f.y }
-                        f.y = value
-                        f.has_y = true
-                    }
-                    fingers[i] = f
-                } else if kind == 0 {
-                    continue
                 }
+                if kind == 0 { continue }
+                let finger = fingers[i]
+                let (dx, dy) = motion(kind, code, value, mut finger)
+                fingers[i] = finger
                 if dx != 0 || dy != 0 { moves += 1 }
                 erase(pixels, row_words, x, y, width, height)
                 x = moved(x, dx, width)
@@ -376,6 +396,14 @@ pub fn main() -> u8 {
                 let (card, output) = found
                 std.sys.Stdio.eprintln("screen ${output.width} x ${output.height}, connector ${output.connector}, pipe ${output.crtc}")
                 if probe { return 0 }
+                if mode == "session" {
+                    let _ = Sys.close(card)
+                    provide { Bus } {
+                        provide { Process } {
+                            return session_test()
+                        }
+                    }
+                }
                 let devices: Vec<i32> = []
                 if mode == "input" {
                     devices = open_inputs()
