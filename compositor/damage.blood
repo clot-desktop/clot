@@ -27,6 +27,8 @@ struct Item {
     /// The title bar's text, boiled down to a number: text cannot sit in a copied value.
     title: u64 = 0
     shade: u32 = 256
+    /// Where it hides whatever is under it.
+    cover: Area = Area { x: 0, y: 0, width: 0, height: 0 }
 }
 
 fn fingerprint(text: str) -> u64 {
@@ -89,6 +91,13 @@ fn add_rect(mut rects: Vec<Area>, added: Area) {
 }
 
 /// Sub-surfaces of `parent`, whose top left corner is at (`left`, `top`), inside `clip`.
+/// Where painting `sf` into `area`, from (`from_x`, `from_y`) of it, leaves nothing of what was
+/// there before.
+fn hides(sf: Surface, area: Area, from_x: u32, from_y: u32) -> Area {
+    if sf.role != 0 && sf.see_through { return nothing() }
+    Area { x: area.x, y: area.y, width: min(area.width, less(sf.width, from_x)), height: min(area.height, less(sf.height, from_y)) }
+}
+
 fn add_children(mut items: Vec<Item>, c: Client, parent: u32, left: i32, top: i32, clip: Area) {
     for sf in c.surfaces {
         if sf.sub == 0 || sf.sub_parent != parent || !sf.mapped { continue }
@@ -163,7 +172,26 @@ fn reach(item: Item) -> Area {
     Area { x: item.area.x, y: item.area.y, width: item.area.width, height: item.area.height + sunk(item.shade) }
 }
 
-fn draw_item(clients: Vec<Client>, item: Item, whole: Screen) needs { std.Unsafe } {
+/// Only what is fully there hides anything.
+fn cover_of(clients: Vec<Client>, item: Item) -> Area {
+    if item.shade < 256 { return nothing() }
+    for c in clients {
+        if c.id != item.client { continue }
+        for sf in c.surfaces {
+            if sf.id != item.surface { continue }
+            if item.kind == WINDOW_ITEM {
+                // The app's area always gets painted whole, its frame does not.
+                let (width, height) = view_size(sf)
+                return Area { x: sf.x, y: sf.y, width: width, height: height }
+            }
+            if item.kind == MENU { return hides(sf, item.area, sf.geometry_x, sf.geometry_y) }
+            return hides(sf, item.area, (item.area.x.to_i32() - item.left).to_u32(), (item.area.y.to_i32() - item.top).to_u32())
+        }
+    }
+    nothing()
+}
+
+fn draw_item(clients: Vec<Client>, item: Item, whole: Screen) needs { Sys, std.Unsafe } {
     let screen = Screen { pixels: whole.pixels, width: whole.width, height: whole.height, clip: whole.clip, alpha: item.shade, down: sunk(item.shade) }
     for c in clients {
         if c.id != item.client { continue }
@@ -182,13 +210,53 @@ fn draw_item(clients: Vec<Client>, item: Item, whole: Screen) needs { std.Unsafe
     }
 }
 
-/// Paints the scene inside the screen's clip.
-fn compose(clients: Vec<Client>, scene: Vec<Item>, screen: Screen) needs { std.Unsafe } {
-    fill(screen, screen.clip, BACKGROUND)
+/// The parts of `outer` around `inner`, which is inside it: above, below, left and right.
+fn around(outer: Area, inner: Area) -> Vec<Area> {
+    let under = inner.y + inner.height
+    let after = inner.x + inner.width
+    [
+        Area { x: outer.x, y: outer.y, width: outer.width, height: inner.y - outer.y }
+        Area { x: outer.x, y: under, width: outer.width, height: outer.y + outer.height - under }
+        Area { x: outer.x, y: inner.y, width: inner.x - outer.x, height: inner.height }
+        Area { x: after, y: inner.y, width: outer.x + outer.width - after, height: inner.height }
+    ]
+}
+
+/// How many times a rectangle is split around what hides part of it.
+const SPLITS: u32 = 6
+
+/// Paints `rect`, starting at the highest thing that hides what is under it there, so that
+/// covered things are not painted at all.
+fn compose_rect(clients: Vec<Client>, scene: Vec<Item>, whole: Screen, rect: Area, depth: u32) needs { Sys, std.Unsafe } {
+    let screen = Screen { pixels: whole.pixels, width: whole.width, height: whole.height, clip: rect }
+    if depth < SPLITS {
+        let i = scene.len()
+        while i > 0 {
+            i -= 1
+            let cover = overlap(scene[i].cover, rect)
+            if is_empty(cover) { continue }
+            let inside = Screen { pixels: whole.pixels, width: whole.width, height: whole.height, clip: cover }
+            for j in i..scene.len() {
+                if !is_empty(overlap(reach(scene[j]), cover)) { draw_item(clients, scene[j], inside) }
+            }
+            // What is left around it may be hidden by something lower.
+            for part in around(rect, cover) {
+                if !is_empty(part) { compose_rect(clients, scene, whole, part, depth + 1) }
+            }
+            return
+        }
+    }
+    fill(screen, rect, BACKGROUND)
     for item in scene {
-        if is_empty(overlap(reach(item), screen.clip)) { continue }
+        if is_empty(overlap(reach(item), rect)) { continue }
         draw_item(clients, item, screen)
     }
+}
+
+/// Paints the scene inside the screen's clip.
+fn compose(clients: Vec<Client>, scene: Vec<Item>, screen: Screen) needs { Sys, std.Unsafe } {
+    let bounds = Area { x: 0, y: 0, width: screen.width, height: screen.height }
+    compose_rect(clients, scene, screen, overlap(screen.clip, bounds), 0)
 }
 
 /// Painted the same way at the same place. What it shows is told apart by its damage.
@@ -231,8 +299,9 @@ fn forget_changes(mut c: Client) {
 
 /// Brings `screen`, which holds the last frame, up to date and returns what was redrawn:
 /// nothing if the picture is the same. With `all`, everything is drawn.
-fn redraw(mut d: Desktop, screen: Screen, all: bool) -> Vec<Area> needs { std.Unsafe } {
+fn redraw(mut d: Desktop, screen: Screen, all: bool) -> Vec<Area> needs { Sys, std.Unsafe } {
     let scene = scene_of(d.clients, d.seat.window)
+    for i in 0..scene.len() { scene[i].cover = cover_of(d.clients, scene[i]) }
     let bounds = Area { x: 0, y: 0, width: screen.width, height: screen.height }
     let rects: Vec<Area> = []
     if all {
@@ -282,4 +351,46 @@ test "only what moved or was drawn into is redrawn" {
     }
     let moved = changes(before, scene_of(clients, focus), clients, bounds)
     assert moved.len() == 2
+}
+
+test "skipping what is covered paints the same picture" {
+    provide { std.sys.Host } {
+        provide { std.Unsafe } {
+            provide { Sys } {
+                let bytes = (BENCH_WIDTH * BENCH_HEIGHT * 4).to_u64()
+                let quick = Screen { pixels: Sys.malloc(bytes), width: BENCH_WIDTH, height: BENCH_HEIGHT }
+                let plain = Screen { pixels: Sys.malloc(bytes), width: BENCH_WIDTH, height: BENCH_HEIGHT }
+                let d = bench_desktop()
+                // Where the top window goes: over the others, off the edge, over the bar and under the menu.
+                let places: [(u32, u32, u32); 6] = [(500, 230, 256), (60, 90, 256), (1500, 700, 256), (0, 0, 256), (1300, 80, 256), (310, 170, 128)]
+                for (x, y, shade) in places {
+                    for c in mut d.clients {
+                        for sf in mut c.surfaces {
+                            if sf.id == 12 {
+                                sf.x = x
+                                sf.y = y
+                                sf.shade = shade
+                            }
+                        }
+                    }
+                    let scene = scene_of(d.clients, d.seat.window)
+                    // Never split: everything is painted, bottom to top.
+                    compose_rect(d.clients, scene, plain, Area { x: 0, y: 0, width: BENCH_WIDTH, height: BENCH_HEIGHT }, SPLITS)
+                    for i in 0..scene.len() { scene[i].cover = cover_of(d.clients, scene[i]) }
+                    compose(d.clients, scene, quick)
+                    let wrong: u64 = 0
+                    for i in 0..bytes / 4 {
+                        if read_word(quick.pixels, i) != read_word(plain.pixels, i) { wrong += 1 }
+                    }
+                    assert wrong == 0
+                }
+            }
+        }
+    }
+}
+
+test "a surface is only see through where it has clear pixels" {
+    let pixels: Vec<u32> = [0xff000000, 0xff000000, 0, 0xff000000]
+    assert has_clear(pixels, 2, Area { x: 0, y: 1, width: 2, height: 1 })
+    assert !has_clear(pixels, 2, Area { x: 0, y: 0, width: 2, height: 1 })
 }

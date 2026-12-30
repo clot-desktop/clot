@@ -40,7 +40,7 @@ fn text_width(text: str) -> u32 {
 }
 
 /// Writes `text`, smoothed over whatever is there, stopping before `limit`.
-fn draw_text(screen: Screen, x: u32, y: u32, limit: u32, text: str, color: u32) needs { std.Unsafe } {
+fn draw_text(screen: Screen, x: u32, y: u32, limit: u32, text: str, color: u32) needs { Sys, std.Unsafe } {
     let at = x
     for c in text.chars() {
         let shape = shape_of(c)
@@ -73,7 +73,7 @@ fn inside_corner(col: u32, row: u32, r: u32) -> u32 {
 }
 
 /// A rectangle with its two top corners rounded.
-fn fill_rounded(screen: Screen, area: Area, r: u32, color: u32) needs { std.Unsafe } {
+fn fill_rounded(screen: Screen, area: Area, r: u32, color: u32) needs { Sys, std.Unsafe } {
     fill(screen, Area { x: area.x, y: area.y + r, width: area.width, height: less(area.height, r) }, color)
     fill(screen, Area { x: area.x + r, y: area.y, width: less(area.width, r * 2), height: r }, color)
     for row in 0..r {
@@ -86,7 +86,7 @@ fn fill_rounded(screen: Screen, area: Area, r: u32, color: u32) needs { std.Unsa
 }
 
 /// A round button of radius `r` centered on (`x`, `y`).
-fn disc(screen: Screen, x: u32, y: u32, r: u32, color: u32) needs { std.Unsafe } {
+fn disc(screen: Screen, x: u32, y: u32, r: u32, color: u32) needs { Sys, std.Unsafe } {
     for row in 0..r {
         for col in 0..r {
             let cover = inside_corner(col, row, r)
@@ -104,7 +104,7 @@ fn disc(screen: Screen, x: u32, y: u32, r: u32, color: u32) needs { std.Unsafe }
 
 /// The title bar sits on top of the window's own area: the name in the middle, three round
 /// buttons on the right.
-fn draw_title(sf: Surface, width: u32, focused: bool, screen: Screen) needs { std.Unsafe } {
+fn draw_title(sf: Surface, width: u32, focused: bool, screen: Screen) needs { Sys, std.Unsafe } {
     let top = less(sf.y, TITLE)
     let color = if focused { TEXT } else { DIM_TEXT }
     let buttons = less(sf.x + width, BUTTON_WIDTH * 3)

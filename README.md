@@ -37,7 +37,7 @@ the password right there. Minimized windows stay on the task bar at the bottom.
 ## Build
 
 You need [Blood](https://github.com/anomalyco/blood) 0.0.26, Clang, `wayland-client`,
-`pangocairo`, `xkbcommon`, `libsystemd`, `librsvg`, plus `konsole` and `dolphin` for the default buttons and `wpctl` for the volume.
+`pangocairo`, `xkbcommon`, `libsystemd`, `librsvg`, `lld`, plus `konsole` and `dolphin` for the default buttons and `wpctl` for the volume.
 
 ```sh
 blood test
@@ -161,7 +161,7 @@ It does not yet share the clipboard with the outer desktop or drag
 and drop, and apps have to draw in software.
 
 ```sh
-cd compositor && blood build wm.main -o wm && ./run.sh
+cd compositor && blood build wm.main -o wm --lto full && ./run.sh
 ```
 
 ## Next

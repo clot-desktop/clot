@@ -19,7 +19,7 @@ main() {
     (: </dev/tty) 2>/dev/null || die "run it from a terminal"
 
     say "Installing dependencies"
-    sudo pacman -S --needed git curl clang pkgconf wayland cairo pango libxkbcommon systemd-libs librsvg labwc xdg-desktop-portal xdg-desktop-portal-gtk </dev/tty
+    sudo pacman -S --needed git curl clang pkgconf wayland cairo pango lld libxkbcommon systemd-libs librsvg labwc xdg-desktop-portal xdg-desktop-portal-gtk </dev/tty
 
     PATH="$HOME/.blood/bin:$PATH"
     if ! command -v blood >/dev/null; then
@@ -40,7 +40,7 @@ main() {
     say "Building"
     cd "$SRC"
     blood build clot.main -o clot
-    (cd compositor && blood build wm.main -o wm)
+    (cd compositor && blood build wm.main -o wm --lto full)
 
     say "Installing the session"
     sudo ./install.sh </dev/tty

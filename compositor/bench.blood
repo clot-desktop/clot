@@ -1,0 +1,90 @@
+/// Measures drawing on a made-up desktop at 1920x1080, without a screen:
+/// `blood build wm.main -o wm && ./wm --bench`.
+namespace wm
+
+const BENCH_WIDTH: u32 = 1920
+const BENCH_HEIGHT: u32 = 1080
+const ROUNDS: u64 = 60
+
+fn solid(width: u32, height: u32, color: u32) -> Vec<u32> {
+    let pixels: Vec<u32> = []
+    for i in 0..(width * height).to_u64() { pixels.push(0xff000000 + color + (i % 7).to_u32()) }
+    pixels
+}
+
+fn bench_window(id: u32, x: u32, y: u32) -> Surface {
+    Surface { id: id, toplevel: id + 100, order: id, stack: id, decorated: true, mapped: true, seen: true, x: x, y: y, width: 1200, height: 800, sent_width: 1200, sent_height: 800, title: "a window with a title", frames: [], pixels: solid(1200, 800, 0x303030) }
+}
+
+fn bench_desktop() -> Desktop {
+    let c = Client { id: 1, fd: -1, out: std.bytes.Bytes.new() }
+    c.surfaces.push(Surface { id: 1, role: 50, layer: 0, mapped: true, width: BENCH_WIDTH, height: BENCH_HEIGHT, sent_width: BENCH_WIDTH, sent_height: BENCH_HEIGHT, frames: [], pixels: solid(BENCH_WIDTH, BENCH_HEIGHT, 0x0a0a0a) })
+    c.surfaces.push(Surface { id: 2, role: 51, layer: 2, mapped: true, exclusive: 30, width: BENCH_WIDTH, height: 30, sent_width: BENCH_WIDTH, sent_height: 30, frames: [], pixels: solid(BENCH_WIDTH, 30, 0x101010) })
+    c.surfaces.push(bench_window(10, 60, 90))
+    c.surfaces.push(bench_window(11, 300, 160))
+    c.surfaces.push(bench_window(12, 500, 230))
+    let holes = solid(400, 300, 0x702030)
+    for i in 0..holes.len() {
+        if (i / 25) % 2 == 0 { holes[i] = 0 }
+    }
+    c.surfaces.push(Surface { id: 3, role: 52, layer: 3, mapped: true, see_through: true, x: 1500, y: 60, width: 400, height: 300, sent_width: 400, sent_height: 300, frames: [], pixels: holes })
+    c.surfaces.push(Surface { id: 13, toplevel: 113, order: 13, stack: 5, mapped: true, seen: true, x: 1400, y: 500, width: 200, height: 100, sent_width: 420, sent_height: 260, sent_states: 2, frames: [], pixels: solid(200, 100, 0x205040) })
+    let d = Desktop { seat: Seat { width: BENCH_WIDTH, height: BENCH_HEIGHT } }
+    d.clients.push(move c)
+    d.seat.window = Target { client: 1, surface: 12 }
+    d
+}
+
+/// Changes the top window as an app or the user would, before round `n`.
+fn change(mut d: Desktop, what: u32, n: u64) {
+    for c in mut d.clients {
+        for sf in mut c.surfaces {
+            if sf.id != 12 { continue }
+            if what == 1 { sf.changed = Area { x: 40, y: 40, width: 10, height: 20 } }
+            if what == 2 { sf.changed = Area { x: 0, y: 0, width: 1200, height: 800 } }
+            if what == 3 { sf.x = 500 + (n % 2).to_u32() * 8 }
+            if what == 4 { sf.shade = 100 + (n % 2).to_u32() * 50 }
+        }
+    }
+}
+
+fn measure(mut d: Desktop, what: u32, screen: Screen, clock: u64, name: str) needs { Sys, std.Unsafe, std.sys.Stdio } {
+    for c in mut d.clients {
+        for sf in mut c.surfaces { sf.shade = 256 }
+    }
+    let _ = redraw(mut d, screen, true)
+    let pixels: u64 = 0
+    let start = now_us(clock)
+    for n in 0..ROUNDS {
+        change(mut d, what, n)
+        let rects = redraw(mut d, screen, what == 0)
+        pixels += covered(rects)
+    }
+    let each = (now_us(clock) - start) / ROUNDS
+    // A number for the picture, to tell whether a faster way of drawing draws the same.
+    let _ = redraw(mut d, screen, true)
+    let sum: u64 = 0
+    for i in 0..(screen.width * screen.height).to_u64() {
+        sum = (sum * 31 + (read_word(screen.pixels, i) % 0x1000000).to_u64()) % 1000000007
+    }
+    std.sys.Stdio.eprintln("$name: $each us a frame, ${pixels / ROUNDS} pixels, picture $sum")
+}
+
+fn bench() needs { Sys, std.Unsafe, std.sys.Stdio } {
+    let memory = Sys.malloc((BENCH_WIDTH * BENCH_HEIGHT * 4).to_u64())
+    let screen = Screen { pixels: memory, width: BENCH_WIDTH, height: BENCH_HEIGHT }
+    let clock = Sys.malloc(16)
+    let d = bench_desktop()
+    measure(mut d, 0, screen, clock, "whole screen")
+    measure(mut d, 1, screen, clock, "typing a letter")
+    measure(mut d, 2, screen, clock, "a window redraws itself")
+    measure(mut d, 3, screen, clock, "dragging a window")
+    measure(mut d, 4, screen, clock, "fading a window")
+
+    // Taking in what an app drew.
+    let source = Sys.malloc(1200 * 800 * 4)
+    let sf = bench_window(20, 0, 0)
+    let start = now_us(clock)
+    for _ in 0..ROUNDS { copy_pixels(mut sf, source, Buffer { pool: 0, offset: 0, width: 1200, height: 800, stride: 4800 }) }
+    std.sys.Stdio.eprintln("taking in a 1200x800 frame: ${(now_us(clock) - start) / ROUNDS} us")
+}

@@ -23,6 +23,7 @@ Clot improves with every Blood release. When a new one is out:
 ```sh
 blood test
 blood build clot.main -o clot
+cd compositor && blood test && blood build wm.main -o wm --lto full
 ```
 
 - **Passing tests do not mean it compiles.** `blood test` only checks what the tests reach:
@@ -152,6 +153,21 @@ which produces an `EVENT_TICK`.
   every 120 frames.
 - `str` never copies: a `@derive(Copy)` struct cannot hold one.
 - `max` is not a bare name: use `std.num.max`.
+
+## Speed
+
+- Measure first: `./wm --bench x` in `compositor/` times drawing on a made-up desktop, and
+  prints a number for each picture, so a faster way can be checked to draw the same.
+- `blood build` already optimizes (`--dev` does not). `--lto full` (needs `lld`) made fading
+  twice as fast and dragging a quarter faster. `BLOOD_CPU=native` added nothing.
+- One pixel at a time through `read_word`, `write_word` or `Vec.push` cost ten times more
+  than whole rows through `wmemcpy` and `wmemset`. A `[u32]` reaches C as pointer and
+  length, so `wmemcpy(to: u64, from: [u32])` needs no count.
+- Blood has no address of a vector's buffer. `memset` of zero bytes on a `mut [u32]`
+  returns it (`Sys.address_of`).
+- `compose_rect` in `damage.blood` does not paint what is covered. If something starts
+  drawing with holes or transparency, `cover_of` must know, or old pixels stay. A test
+  compares it with painting everything.
 
 ## Text and animation
 

@@ -449,7 +449,7 @@ fn layer_request(mut sf: Surface, opcode: u32, a: [u32]) {
 }
 
 /// `wl_surface.commit`: takes the new pixels, then tells the client its size if it changed.
-fn commit(mut sf: Surface, mut out: std.bytes.Bytes, buffers: Map<u32, Buffer>, pools: Map<u32, Pool>, screen_width: u32, screen_height: u32) needs { std.Unsafe } {
+fn commit(mut sf: Surface, mut out: std.bytes.Bytes, buffers: Map<u32, Buffer>, pools: Map<u32, Pool>, screen_width: u32, screen_height: u32) needs { Sys, std.Unsafe } {
     if sf.has_attach {
         sf.has_attach = false
         if sf.attached == 0 {
@@ -487,35 +487,50 @@ fn damaged(a: [u32]) -> Area {
 
 /// Brings our copy of the surface up to date: only the damaged part when the size is the
 /// same, everything when it is not or the app did not say.
-fn copy_pixels(mut sf: Surface, source: u64, buffer: Buffer) needs { std.Unsafe } {
+fn copy_pixels(mut sf: Surface, source: u64, buffer: Buffer) needs { Sys, std.Unsafe } {
     // No window is bigger than the largest screen we accept.
     let width = min(buffer.width, 3840)
     let height = min(buffer.height, 2160)
     let whole = Area { x: 0, y: 0, width: width, height: height }
     let hurt = sf.pending
     sf.pending = nothing()
-    let start = source + buffer.offset.to_u64()
-    if sf.width == width && sf.height == height && sf.pixels.len() == (width * height).to_u64() && !is_empty(hurt) {
-        let part = overlap(hurt, whole)
-        for y in part.y..(part.y + part.height) {
-            let from = start + y.to_u64() * buffer.stride.to_u64()
-            for x in part.x..(part.x + part.width) {
-                let at = (y * width + x).to_u64()
-                sf.pixels[at] = read_word(from, x.to_u64())
-            }
-        }
+    let same = sf.width == width && sf.height == height && sf.pixels.len() == (width * height).to_u64()
+    let part = if same && !is_empty(hurt) { overlap(hurt, whole) } else { whole }
+    if same {
         sf.changed = join(sf.changed, part)
-        return
+    } else {
+        // What it covered before must be drawn again too, in case it shrank.
+        sf.changed = join(sf.changed, join(whole, Area { x: 0, y: 0, width: sf.width, height: sf.height }))
+        sf.pixels = Vec.filled((width * height).to_u64(), 0u32)
+        sf.width = width
+        sf.height = height
     }
-    // What it covered before must be drawn again too, in case it shrank.
-    sf.changed = join(sf.changed, join(whole, Area { x: 0, y: 0, width: sf.width, height: sf.height }))
-    sf.pixels.clear()
-    for y in 0..height {
-        let from = start + y.to_u64() * buffer.stride.to_u64()
-        for x in 0..width { sf.pixels.push(read_word(from, x.to_u64())) }
+    if part.width == 0 || part.height == 0 { return }
+    let start = source + buffer.offset.to_u64()
+    let to = Sys.address_of(mut sf.pixels.view_of_mut(), 0)
+    for y in part.y..(part.y + part.height) {
+        let from = start + y.to_u64() * buffer.stride.to_u64() + part.x.to_u64() * 4
+        let _ = Sys.copy(to + (y * width + part.x).to_u64() * 4, from, part.width.to_u64() * 4)
     }
-    sf.width = width
-    sf.height = height
+    // Only bars and menus are asked whether something shows through them.
+    if sf.role == 0 { return }
+    let clear = has_clear(sf.pixels, width, part)
+    if clear {
+        sf.see_through = true
+    } else if part.width == width && part.height == height {
+        sf.see_through = false
+    }
+}
+
+/// Whether some pixel in `part` is fully transparent.
+fn has_clear(pixels: [u32], width: u32, part: Area) -> bool {
+    for y in part.y..(part.y + part.height) {
+        let first = (y * width + part.x).to_u64()
+        for pixel in pixels[first..first + part.width.to_u64()] {
+            if pixel < 0x01000000 { return true }
+        }
+    }
+    false
 }
 
 test "a damage rectangle with huge or negative numbers stays in range" {
