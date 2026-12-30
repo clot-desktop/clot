@@ -74,6 +74,15 @@ Hyprland; not KWin, and not the experimental compositor yet).
 
 ## Install the session
 
+On Arch Linux and derivatives, one line installs the dependencies and Blood, builds Clot
+and adds the session. Run it again to update.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/provingch/clot/main/get.sh | sh
+```
+
+By hand, from a clone:
+
 ```sh
 sudo ./install.sh          # then pick "Clot" on the login screen
 sudo ./install.sh remove
