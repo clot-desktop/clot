@@ -118,13 +118,23 @@ assets/           logo (assets/logo.py regenerates it) and screenshot
 ## Compositor experiment
 
 `compositor/` is a Wayland compositor written only in Blood. It runs in a window of your
-current desktop, can be resized, hosts Clot's own pieces and tiles ordinary windows: the first one on the
-left, the rest stacked on the right. Menus, copy and paste between its own apps and the task
-bar work. Windows get a title bar with their name, minimize, maximize and close. Click to
-focus, <kbd>Alt</kbd> + <kbd>J</kbd> for the next window, <kbd>Alt</kbd> + <kbd>Q</kbd> to
-close it.
+current desktop, can be resized and hosts Clot's own pieces and ordinary windows. Menus, copy
+and paste between its own apps and the task bar work.
 
-It does not yet drive the screen itself, share the clipboard with the outer desktop or drag
+| | |
+|---|---|
+| Move a window | drag its title bar, or <kbd>Alt</kbd> + left drag |
+| Resize it | drag its bottom right corner, or <kbd>Alt</kbd> + right drag |
+| Minimize, maximize, close | the title bar buttons |
+| Next window, close it | <kbd>Alt</kbd> + <kbd>J</kbd>, <kbd>Alt</kbd> + <kbd>Q</kbd> |
+| Free windows or tiles | <kbd>Alt</kbd> + <kbd>T</kbd> |
+
+It can also drive the screen itself, without another window manager: from a text console
+(<kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>F5</kbd>) run `compositor/start.sh`, and leave with
+<kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>Backspace</kbd>. This is very new, and it stops by
+itself after three minutes unless `CLOT_SECONDS=0`.
+
+It does not yet share the clipboard with the outer desktop or drag
 and drop, and apps have to draw in software.
 
 ```sh

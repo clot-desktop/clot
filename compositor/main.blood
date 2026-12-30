@@ -71,6 +71,93 @@ fn scripted_click(text: str) -> Option<(u32, u32)> {
     }
 }
 
+/// The apps connected to us and everything we remember between two frames about them.
+struct Desktop {
+    clients: Vec<Client> = []
+    seat: Seat
+    next_id: u32 = 1
+    next_order: u32 = 1
+    newest_window: u32 = 0
+    offered: Selection = Selection { client: 0, source: 0 }
+    offered_to: u32 = 0
+    shown_focus: Target = Target { client: 0, surface: 0 }
+    shown_maximized: Target = Target { client: 0, surface: 0 }
+    /// The highest level in the window stack.
+    top: u32 = 0
+}
+
+/// Acts on what clients and the user did: actions, focus and sizes. True if the picture
+/// changes because of it.
+fn update(mut d: Desktop, width: u32, height: u32, s: Scratch) -> bool needs { Sys, std.Unsafe } {
+    apply_actions(mut d.clients, mut d.seat)
+    deliver_pastes(mut d.clients, d.seat.selection, s)
+    keep_window_focus(d.clients, mut d.seat, mut d.newest_window)
+    let changed = d.seat.dirty || d.seat.window != d.shown_focus || d.seat.maximized != d.shown_maximized
+    d.seat.dirty = false
+    if d.seat.window != d.shown_focus { raise(mut d.clients, d.seat.window, mut d.top) }
+    d.shown_focus = d.seat.window
+    d.shown_maximized = d.seat.maximized
+    // Sizes and focus go to the windows even while nothing can be drawn.
+    arrange(mut d.clients, d.seat.window, d.seat.maximized, width, height, d.seat.tiling, mut d.next_order)
+    changed
+}
+
+/// Sends the clients everything queued for them.
+fn deliver(mut d: Desktop) needs { Sys, std.Unsafe } {
+    sync_tasks(mut d.clients, d.seat.window)
+    // Before the keyboard arrives, so the app already knows what it can paste.
+    let to = wants_keyboard(d.clients, d.seat.window).client
+    if to != d.offered_to || d.seat.selection != d.offered {
+        offer_selection(mut d.clients, d.seat.selection, to)
+        d.offered_to = to
+        d.offered = d.seat.selection
+    }
+    focus_keyboard(mut d.clients, mut d.seat)
+    for c in mut d.clients { flush_client(mut c) }
+}
+
+/// Serves whoever has something: `watched` and `ready` are the listening socket followed by
+/// the clients. True if anything happened.
+fn serve_ready(mut d: Desktop, listen_fd: i32, watched: [i32], ready: Vec<bool>, first: u64, s: Scratch) -> bool needs { Sys, std.Unsafe } {
+    let changed = false
+    for i in (first + 1)..watched.len() {
+        if !ready[i] { continue }
+        for c in mut d.clients {
+            if c.fd == watched[i] { serve_client(mut c, mut d.seat, s) }
+        }
+        changed = true
+    }
+    if ready[first] {
+        let fd = Sys.accept4(listen_fd, 0, 0, 0)
+        if fd >= 0 && d.clients.len() < MAX_CLIENTS {
+            let c = Client { id: d.next_id, fd: fd, out: std.bytes.Bytes.new() }
+            c.kinds.insert(DISPLAY, DISPLAY)
+            d.clients.push(move c)
+            d.next_id += 1
+        } else if fd >= 0 {
+            let _ = Sys.close(fd)
+        }
+    }
+    changed
+}
+
+/// Forgets the clients that left. True if there was one.
+fn reap(mut d: Desktop) -> bool needs { Sys } {
+    let gone = false
+    let kept: Vec<Client> = []
+    for c in move std.mem.take(mut d.clients) {
+        if c.alive {
+            kept.push(move c)
+        } else {
+            if d.seat.selection.client == c.id { d.seat.selection = Selection { client: 0, source: 0 } }
+            drop_client(mut c)
+            gone = true
+        }
+    }
+    d.clients = kept
+    gone
+}
+
 fn serve(host_path: str, path: str, screenshot: str, click: str, debug: bool) needs { Sys, std.Unsafe, std.os.Libc, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.os.Errno } {
     let desktop = std.os.unix_connect(host_path)?
     defer std.os.close_quiet(move desktop)
@@ -88,60 +175,34 @@ fn serve(host_path: str, path: str, screenshot: str, click: str, debug: bool) ne
 
     let set = Sys.malloc((MAX_CLIENTS + 2) * 8)
     let from_client = scratch()
-    let clients: Vec<Client> = []
-    let seat = Seat { width: START_WIDTH, height: START_HEIGHT }
-    let next_id: u32 = 1
+    let d = Desktop { seat: Seat { width: START_WIDTH, height: START_HEIGHT } }
     let changed = true
     let frames: u64 = 0
     let pending = scripted_click(click)
-    let next_order: u32 = 1
-    let newest_window: u32 = 0
-    let offered = Selection { client: 0, source: 0 }
-    let offered_to: u32 = 0
-    let shown_focus = Target { client: 0, surface: 0 }
-    let shown_maximized = Target { client: 0, surface: 0 }
     let started = Sys.time(0)
     loop {
         if host.wanted_width != 0 && (host.wanted_width != host.width || host.wanted_height != host.height) {
             resize_window(mut host, desktop.borrow(), from_host)?
-            seat.width = host.width
-            seat.height = host.height
+            d.seat.width = host.width
+            d.seat.height = host.height
             changed = true
         }
-        apply_actions(mut clients, mut seat)
-        deliver_pastes(mut clients, seat.selection, from_client)
-        keep_window_focus(clients, mut seat, mut newest_window)
-        if seat.window != shown_focus || seat.maximized != shown_maximized {
-            shown_focus = seat.window
-            shown_maximized = seat.maximized
-            changed = true
-        }
-        // Sizes and focus go to the windows even while no buffer is free.
-        arrange(mut clients, seat.window, seat.maximized, host.width, host.height, mut next_order)
+        if update(mut d, host.width, host.height, from_client) { changed = true }
         if changed && free_buffer(host) is .Some(i) {
             let screen = Screen { pixels: buffer_pixels(host, i), width: host.width, height: host.height }
-            compose(clients, seat.window, screen)
+            compose(d.clients, d.seat.window, screen)
             present(mut host, i)
             changed = false
             frames += 1
             if debug { std.sys.Stdio.eprintln("frame $frames in buffer $i") }
             if !screenshot.is_empty() { save(screen, screenshot)? }
         }
-        sync_tasks(mut clients, seat.window)
-        // Before the keyboard arrives, so the app already knows what it can paste.
-        let to = wants_keyboard(clients, seat.window).client
-        if to != offered_to || seat.selection != offered {
-            offer_selection(mut clients, seat.selection, to)
-            offered_to = to
-            offered = seat.selection
-        }
-        focus_keyboard(mut clients, mut seat)
-        for c in mut clients { flush_client(mut c) }
+        deliver(mut d)
         flush(mut host, desktop.borrow())?
         if host.closed { break }
 
         let watched: Vec<i32> = [host.fd, listen_fd]
-        for c in clients { watched.push(c.fd) }
+        for c in d.clients { watched.push(c.fd) }
         let timeout: i32 = if pending.is_some() { 200 } else { -1 }
         let ready = wait(set, watched.view_of(), timeout)
 
@@ -149,55 +210,26 @@ fn serve(host_path: str, path: str, screenshot: str, click: str, debug: bool) ne
             if !host_events(mut host, from_host) { break }
             for i in 0..host.inputs.len() {
                 let m = Message { object: host.inputs[i].object, opcode: host.inputs[i].opcode, args: host.inputs[i].args.clone() }
-                input(mut clients, mut seat, mut host.fds, from_client, host.ids.pointer, m)
+                input(mut d.clients, mut d.seat, mut host.fds, from_client, host.ids.pointer, m)
             }
             host.inputs.clear()
         }
-        for i in 0..clients.len() {
-            if ready[i + 2] {
-                for c in mut clients {
-                    if c.fd == watched[i + 2] { serve_client(mut c, mut seat, from_client) }
-                }
-                changed = true
-            }
-        }
-        if ready[1] {
-            let fd = Sys.accept4(listen_fd, 0, 0, 0)
-            if fd >= 0 && clients.len() < MAX_CLIENTS {
-                let c = Client { id: next_id, fd: fd, out: std.bytes.Bytes.new() }
-                c.kinds.insert(DISPLAY, DISPLAY)
-                clients.push(move c)
-                next_id += 1
-            } else if fd >= 0 {
-                let _ = Sys.close(fd)
-            }
-        }
+        if serve_ready(mut d, listen_fd, watched.view_of(), ready, 1, from_client) { changed = true }
         if pending is .Some(point) {
             if Sys.time(0) >= started + 2 {
-                seat.x = point.0 * 256
-                seat.y = point.1 * 256
-                pointer_moved(mut clients, mut seat)
+                d.seat.x = point.0 * 256
+                d.seat.y = point.1 * 256
+                pointer_moved(mut d.clients, mut d.seat)
                 // BTN_LEFT, pressed and released.
-                button(mut clients, mut seat, 0x110, 1)
-                button(mut clients, mut seat, 0x110, 0)
+                button(mut d.clients, mut d.seat, 0x110, 1)
+                button(mut d.clients, mut d.seat, 0x110, 0)
                 pending = .None
             }
         }
-
-        let kept: Vec<Client> = []
-        for c in move clients {
-            if c.alive {
-                kept.push(move c)
-            } else {
-                if seat.selection.client == c.id { seat.selection = Selection { client: 0, source: 0 } }
-                drop_client(mut c)
-                changed = true
-            }
-        }
-        clients = kept
+        if reap(mut d) { changed = true }
         continue()
     }
-    for c in mut clients { drop_client(mut c) }
+    for c in mut d.clients { drop_client(mut c) }
 }
 
 /// Saves the screen as a binary PPM, to check it without looking.
@@ -221,21 +253,33 @@ fn host_socket() -> Option<str> needs { std.sys.Env } {
     .Some(std.path.join(dir, display))
 }
 
-/// Usage: wm SOCKET_PATH [SCREENSHOT_PATH]
+/// Usage: wm SOCKET_PATH [SCREENSHOT_PATH], inside a running desktop, or
+/// wm --screen SOCKET_PATH [SCREENSHOT_PATH], from a text console.
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         provide { std.os.Libc } {
             provide { std.Unsafe } {
                 provide { Sys } {
-                    let args = std.os.args()
-                    let .Some(host) = host_socket() else { return 2 }
-                    if args.is_empty() { return 2 }
-                    let screenshot = if args.len() > 1 { args[1].clone() } else { "" }
-                    try {
-                        serve(host, args[0], screenshot, std.sys.Env.var("WM_CLICK") ?? "", std.sys.Env.var("WM_DEBUG").is_some())?
-                        0
-                    } catch {
-                        _ => 1
+                    provide { Bus } {
+                        provide { Xkb } {
+                            let args = std.os.args()
+                            let own = args.len() > 0 && args[0] == "--screen"
+                            let at: u64 = if own { 1 } else { 0 }
+                            if args.len() <= at { return 2 }
+                            let screenshot = if args.len() > at + 1 { args[at + 1].clone() } else { "" }
+                            try {
+                                if own {
+                                    let seconds = std.sys.Env.var("WM_SECONDS") ?? "0"
+                                    serve_screen(args[at], screenshot, parse_seconds(seconds))?
+                                } else {
+                                    let .Some(host) = host_socket() else { return 2 }
+                                    serve(host, args[at], screenshot, std.sys.Env.var("WM_CLICK") ?? "", std.sys.Env.var("WM_DEBUG").is_some())?
+                                    0
+                                }
+                            } catch {
+                                _ => 1
+                            }
+                        }
                     }
                 }
             }

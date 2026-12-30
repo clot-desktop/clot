@@ -1,0 +1,465 @@
+/// Driving the screen, mouse and keyboard ourselves, without another compositor: logind
+/// lends the devices, DRM shows the picture and evdev says what the user does.
+namespace wm
+
+// Requests from <drm/drm.h>: direction, size of the struct, 'd', number.
+const GET_RESOURCES: u64 = 0xc04064a0
+const GET_CRTC: u64 = 0xc06864a1
+const SET_CRTC: u64 = 0xc06864a2
+const SET_CURSOR: u64 = 0xc01c64a3
+const GET_ENCODER: u64 = 0xc01464a6
+const GET_CONNECTOR: u64 = 0xc05064a7
+const ADD_FB: u64 = 0xc01c64ae
+const DIRTY_FB: u64 = 0xc01864b1
+const CREATE_DUMB: u64 = 0xc02064b2
+const MAP_DUMB: u64 = 0xc01064b3
+const CURSOR_IMAGE: u32 = 1
+const CURSOR_MOVE: u32 = 2
+const CURSOR_SIZE: u32 = 64
+const PLUGGED: u32 = 1
+/// Words in `drm_mode_crtc`, where its mode starts and how long the mode is.
+const CRTC_WORDS: u64 = 26
+const MODE_AT: u64 = 9
+const MODE_WORDS: u64 = 17
+
+const DRM_MAJOR: u32 = 226
+const INPUT_MAJOR: u32 = 13
+/// `/dev/input/eventN` has minor 64 + N.
+const INPUT_MINOR: u32 = 64
+
+fn get(address: u64, index: u64) -> u32 needs { std.Unsafe } {
+    read_word(address, index)
+}
+
+fn put(address: u64, index: u64, value: u32) needs { std.Unsafe } {
+    write_word(address, index, value)
+}
+
+fn get_long(address: u64, index: u64) -> u64 needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u64>(address).read_at(index)
+}
+
+fn put_long(address: u64, index: u64, value: u64) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u64>(address).write_at(index, value)
+}
+
+/// Zeroed memory of `words` 32-bit words. Freed when the process ends.
+fn zeroed(words: u64) -> u64 needs { Sys, std.Unsafe } {
+    let at = Sys.malloc(words * 4)
+    for i in 0..words { put(at, i, 0) }
+    at
+}
+
+// --- the screen ---
+
+/// A screen that is plugged in and the pipe that drives it.
+@derive(Copy)
+struct Output { connector: u32, crtc: u32, modes: u64 }
+
+/// A framebuffer: its id, the buffer behind it and where it is mapped.
+@derive(Copy)
+struct Picture { fb: u32, handle: u32, pixels: u64, width: u32, height: u32, pitch: u32 }
+
+/// The first connected screen.
+fn find_output(card: i32) -> Option<Output> needs { Sys, std.Unsafe } {
+    // Ask twice: first how many, then with room for them.
+    let resources = zeroed(16)
+    if Sys.ioctl(card, GET_RESOURCES, resources) != 0 { return .None }
+    let crtc_count = get(resources, 9)
+    let connector_count = get(resources, 10)
+    if crtc_count == 0 || connector_count == 0 { return .None }
+    let crtcs = zeroed(crtc_count.to_u64())
+    let connectors = zeroed(connector_count.to_u64())
+    let again = zeroed(16)
+    put_long(again, 1, crtcs)
+    put_long(again, 2, connectors)
+    put(again, 9, crtc_count)
+    put(again, 10, connector_count)
+    if Sys.ioctl(card, GET_RESOURCES, again) != 0 { return .None }
+    for i in 0..connector_count.to_u64() {
+        let id = get(connectors, i)
+        let info = zeroed(20)
+        put(info, 12, id)
+        if Sys.ioctl(card, GET_CONNECTOR, info) != 0 { continue }
+        let mode_count = get(info, 8)
+        if get(info, 15) != PLUGGED || mode_count == 0 { continue }
+        let modes = zeroed(mode_count.to_u64() * MODE_WORDS)
+        let filled = zeroed(20)
+        put_long(filled, 1, modes)
+        put(filled, 8, mode_count)
+        put(filled, 12, id)
+        if Sys.ioctl(card, GET_CONNECTOR, filled) != 0 { continue }
+        let encoder_id = get(filled, 11)
+        let crtc = get(crtcs, 0)
+        if encoder_id != 0 {
+            let encoder = zeroed(5)
+            put(encoder, 0, encoder_id)
+            if Sys.ioctl(card, GET_ENCODER, encoder) == 0 && get(encoder, 2) != 0 { crtc = get(encoder, 2) }
+        }
+        return .Some(Output { connector: id, crtc: crtc, modes: modes })
+    }
+    .None
+}
+
+/// What the pipe shows now, as a `drm_mode_crtc`, to copy its mode and to put it back.
+fn current(card: i32, output: Output) -> (u64, bool) needs { Sys, std.Unsafe } {
+    let state = zeroed(CRTC_WORDS)
+    put(state, 3, output.crtc)
+    let had = Sys.ioctl(card, GET_CRTC, state) == 0 && get(state, 8) != 0
+    (state, had)
+}
+
+fn show(card: i32, output: Output, fb: u32, mode: u64) -> bool needs { Sys, std.Unsafe } {
+    let connector = zeroed(1)
+    put(connector, 0, output.connector)
+    let request = zeroed(CRTC_WORDS)
+    put_long(request, 0, connector)
+    put(request, 2, 1)
+    put(request, 3, output.crtc)
+    put(request, 4, fb)
+    put(request, 8, 1)
+    for i in 0..MODE_WORDS { put(request, MODE_AT + i, get(mode, i)) }
+    Sys.ioctl(card, SET_CRTC, request) == 0
+}
+
+/// A buffer in the card's memory, mapped into ours. With `framebuffer`, one the screen can
+/// show.
+fn make_picture(card: i32, width: u32, height: u32, framebuffer: bool) -> Option<Picture> needs { Sys, std.Unsafe } {
+    let dumb = zeroed(8)
+    put(dumb, 0, height)
+    put(dumb, 1, width)
+    put(dumb, 2, 32)
+    if Sys.ioctl(card, CREATE_DUMB, dumb) != 0 { return .None }
+    let handle = get(dumb, 4)
+    let pitch = get(dumb, 5)
+    let size = get_long(dumb, 3)
+    let fb: u32 = 0
+    if framebuffer {
+        let add = zeroed(7)
+        put(add, 1, width)
+        put(add, 2, height)
+        put(add, 3, pitch)
+        put(add, 4, 32)
+        put(add, 5, 24)
+        put(add, 6, handle)
+        if Sys.ioctl(card, ADD_FB, add) != 0 { return .None }
+        fb = get(add, 0)
+    }
+    let map = zeroed(4)
+    put(map, 0, handle)
+    if Sys.ioctl(card, MAP_DUMB, map) != 0 { return .None }
+    let pixels = Sys.mmap(0, size, 3, 1, card, get_long(map, 1).to_i64())
+    if pixels == FAILED { return .None }
+    .Some(Picture { fb: fb, handle: handle, pixels: pixels, width: width, height: height, pitch: pitch })
+}
+
+/// The arrow: white with a black edge, on the card's own cursor layer so that moving it
+/// draws nothing.
+fn draw_arrow(cursor: Picture) needs { std.Unsafe } {
+    let row_words = (cursor.pitch / 4).to_u64()
+    for y in 0..CURSOR_SIZE {
+        for x in 0..CURSOR_SIZE {
+            let inside = y < 18 && x <= y && x < less(26, y)
+            let edge = inside && (x == 0 || x == y || y == 17 || x + 1 == less(26, y))
+            let color: u32 = if edge { 0xff000000 } else if inside { 0xffffffff } else { 0 }
+            put(cursor.pixels, y.to_u64() * row_words + x.to_u64(), color)
+        }
+    }
+}
+
+/// Shows the cursor image (`CURSOR_IMAGE`) or moves it (`CURSOR_MOVE`).
+fn set_cursor(card: i32, output: Output, request: u64, flags: u32, x: u32, y: u32, handle: u32) needs { Sys, std.Unsafe } {
+    put(request, 0, flags)
+    put(request, 1, output.crtc)
+    put(request, 2, x)
+    put(request, 3, y)
+    put(request, 4, CURSOR_SIZE)
+    put(request, 5, CURSOR_SIZE)
+    put(request, 6, handle)
+    let _ = Sys.ioctl(card, SET_CURSOR, request)
+}
+
+/// Copies the composed frame to the screen and says it changed: a panel that refreshes
+/// itself would otherwise keep the old one.
+fn flip(card: i32, picture: Picture, frame: u64, dirty: u64) needs { Sys, std.Unsafe } {
+    for y in 0..picture.height {
+        let _ = Sys.copy(picture.pixels + y.to_u64() * picture.pitch.to_u64(), frame + y.to_u64() * picture.width.to_u64() * 4, picture.width.to_u64() * 4)
+    }
+    put(dirty, 0, picture.fb)
+    let _ = Sys.ioctl(card, DIRTY_FB, dirty)
+}
+
+// --- logind ---
+
+/// A device lent to us.
+@derive(Copy)
+struct Device { major: u32, minor: u32, fd: i32, touch: Touch = Touch {} }
+
+/// Our connection, a slot for replies and room for the values read from them.
+@derive(Copy)
+struct Login { bus: u64, reply: u64, values: u64 }
+
+fn session_call(login: Login, member: std.ffi.CStr, types: std.ffi.CStr, first: u32, second: u32, reply: u64) -> i32 needs { Bus } {
+    Bus.call(login.bus, c"org.freedesktop.login1", c"/org/freedesktop/login1/session/auto", c"org.freedesktop.login1.Session", member, 0, reply, types, first, second)
+}
+
+/// Borrows a device. The descriptor, or -1.
+fn borrow_device(login: Login, major: u32, minor: u32) -> i32 needs { Sys, Bus, std.Unsafe } {
+    put_long(login.reply, 0, 0)
+    if session_call(login, c"TakeDevice", c"uu", major, minor, login.reply) < 0 { return -1 }
+    let message = get_long(login.reply, 0)
+    // (descriptor, whether it starts paused). The message owns the descriptor.
+    let ok = Bus.read(message, c"hb", login.values, login.values + 4, 0) >= 0
+    let fd = if ok { Sys.duplicate(get(login.values, 0).to_i32()) } else { -1 }
+    let _ = Bus.release(message)
+    fd
+}
+
+fn connect() -> Option<Login> needs { Sys, Bus, std.Unsafe, std.sys.Stdio } {
+    let slot = zeroed(2)
+    if Bus.open_system(slot) < 0 { return .None }
+    let login = Login { bus: get_long(slot, 0), reply: zeroed(2), values: zeroed(16) }
+    let result = session_call(login, c"TakeControl", c"b", 0, 0, 0)
+    if result < 0 {
+        std.sys.Stdio.eprintln("logind refused the session (error ${-result}): run this from a text console")
+        return .None
+    }
+    .Some(login)
+}
+
+/// Handles what logind has sent: devices taken away and given back when the console is
+/// switched. False if the bus is gone.
+fn serve_bus(login: Login, slot: u64, mut visible: bool, mut returned: bool, mut inputs: Vec<Device>) -> bool needs { Sys, Bus, std.Unsafe } {
+    let interface = c"org.freedesktop.login1.Session"
+    loop {
+        put_long(slot, 0, 0)
+        let result = Bus.process(login.bus, slot)
+        if result < 0 { return false }
+        let message = get_long(slot, 0)
+        if message != 0 && Bus.is_signal(message, interface, c"PauseDevice") > 0 {
+            // (major, minor, "pause", "force" or "gone")
+            if Bus.read(message, c"uus", login.values, login.values + 4, login.values + 8) >= 0 {
+                let major = get(login.values, 0)
+                let minor = get(login.values, 1)
+                let kind = get_long(login.values, 1)
+                if major == DRM_MAJOR { visible = false }
+                // Only a polite "pause" waits for an answer.
+                if std.ffi.MutPtr.from_raw<u8>(kind).read_at(0) == 'p' {
+                    let _ = session_call(login, c"PauseDeviceComplete", c"uu", major, minor, 0)
+                }
+            }
+        } else if message != 0 && Bus.is_signal(message, interface, c"ResumeDevice") > 0 {
+            // (major, minor, a new descriptor)
+            if Bus.read(message, c"uuh", login.values, login.values + 4, login.values + 8) >= 0 {
+                let major = get(login.values, 0)
+                let minor = get(login.values, 1)
+                if major == DRM_MAJOR {
+                    // The descriptor we have is allowed to draw again.
+                    visible = true
+                    returned = true
+                } else {
+                    let fd = Sys.duplicate(get(login.values, 2).to_i32())
+                    for i in 0..inputs.len() {
+                        let d = inputs[i]
+                        if d.major == major && d.minor == minor {
+                            let _ = Sys.close(d.fd)
+                            inputs[i] = Device { major: major, minor: minor, fd: fd }
+                        }
+                    }
+                }
+            }
+        }
+        if message != 0 { let _ = Bus.release(message) }
+        if result == 0 { break }
+        continue()
+    }
+    true
+}
+
+// --- the loop ---
+
+/// `WM_SECONDS`: stop by itself after this long; 0 for never.
+fn parse_seconds(text: str) -> u32 {
+    try {
+        std.num.parse_u64(text)?.to_u32()
+    } catch {
+        _ => 0
+    }
+}
+
+/// The user's keymap in a shared memory file, as apps expect it. `XKB_DEFAULT_LAYOUT`
+/// picks the layout.
+fn make_keymap(mut seat: Seat) -> u64 needs { Sys, Xkb, std.Unsafe } {
+    let keymap = Xkb.keymap(Xkb.context(0), 0, 0)
+    if keymap == 0 { return 0 }
+    // Format 1 is the text one.
+    let text = Xkb.keymap_text(keymap, 1)
+    let size = Sys.length(text) + 1
+    let file = Sys.memfd_create(c"clot-keymap", 1)
+    if file < 0 || Sys.ftruncate(file, size.to_i64()) != 0 { return 0 }
+    let at = Sys.mmap(0, size, 3, 1, file, 0)
+    if at == FAILED { return 0 }
+    let _ = Sys.copy(at, text, size)
+    let _ = Sys.munmap(at, size)
+    seat.keymap_fd = file
+    seat.keymap_size = size.to_u32()
+    Xkb.state(keymap)
+}
+
+fn serve_screen(path: str, screenshot: str, seconds: u32) -> u8 needs { Sys, Bus, Xkb, std.Unsafe, std.os.Libc, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.os.Errno } {
+    if seconds > 0 { let _ = Sys.alarm(seconds) }
+    let .Some(login) = connect() else { return 1 }
+    let card: i32 = -1
+    let found: Option<Output> = .None
+    for minor in 0..3 {
+        let number: u32 = minor.to_u32()
+        let fd = borrow_device(login, DRM_MAJOR, number)
+        if fd < 0 { continue }
+        if find_output(fd) is .Some(output) {
+            card = fd
+            found = .Some(output)
+            break
+        }
+        let _ = Sys.close(fd)
+        let _ = session_call(login, c"ReleaseDevice", c"uu", DRM_MAJOR, number, 0)
+    }
+    let .Some(output) = found else {
+        std.sys.Stdio.eprintln("logind did not give us a graphics card with a screen")
+        return 2
+    }
+    let inputs: Vec<Device> = []
+    for i in 0..32 {
+        let minor: u32 = INPUT_MINOR + i.to_u32()
+        let fd = borrow_device(login, INPUT_MAJOR, minor)
+        if fd >= 0 { inputs.push(Device { major: INPUT_MAJOR, minor: minor, fd: fd }) }
+    }
+    if inputs.is_empty() {
+        std.sys.Stdio.eprintln("logind did not give us any input device")
+        return 3
+    }
+
+    // Keep the resolution in use, else the screen's preferred one.
+    let (before, had) = current(card, output)
+    let mode = if had { before + MODE_AT * 4 } else { output.modes }
+    let width = get(mode, 1) % 65536
+    let height = get(mode, 3) / 65536
+    let .Some(picture) = make_picture(card, width, height, true) else { return 4 }
+    // Composed here first, so the screen never shows a half drawn frame.
+    let frame = Sys.malloc(width.to_u64() * height.to_u64() * 4)
+    let d = Desktop { seat: Seat { width: width, height: height, x: width * 128, y: height * 128 } }
+    let keyboard = make_keymap(mut d.seat)
+    if keyboard == 0 {
+        std.sys.Stdio.eprintln("could not build the keymap")
+        return 5
+    }
+
+    let listener = std.os.unix_listen(path, 8)?
+    defer std.os.close_quiet(move listener)
+    let listen_fd = listener.borrow().raw_fd()
+
+    let dirty = zeroed(6)
+    if !show(card, output, picture.fb, mode) {
+        std.sys.Stdio.eprintln("the kernel refused to show the picture")
+        return 6
+    }
+    let cursor_request = zeroed(7)
+    let arrow = make_picture(card, CURSOR_SIZE, CURSOR_SIZE, false)
+    if arrow is .Some(cursor) {
+        draw_arrow(cursor)
+        set_cursor(card, output, cursor_request, CURSOR_IMAGE | CURSOR_MOVE, d.seat.x / 256, d.seat.y / 256, cursor.handle)
+    }
+    std.sys.Stdio.eprintln("listening on $path; Ctrl+Alt+Backspace leaves")
+
+    let set = Sys.malloc((MAX_CLIENTS + 35) * 8)
+    let event = zeroed(6)
+    let slot = zeroed(2)
+    let from_client = scratch()
+    let user = User {}
+    let visible = true
+    let returned = false
+    let changed = true
+    loop {
+        if !serve_bus(login, slot, mut visible, mut returned, mut inputs) { break }
+        if returned {
+            returned = false
+            user = User {}
+            // Ctrl and Alt were let go while another console had the keyboard.
+            for code in [KEY_LEFTCTRL, KEY_RIGHTCTRL, KEY_LEFTALT, KEY_RIGHTALT] {
+                let _ = act(mut d, keyboard, Input { kind: KEY, time: d.seat.time, first: code, second: 0 })
+            }
+            let _ = show(card, output, picture.fb, mode)
+            if arrow is .Some(cursor) {
+                set_cursor(card, output, cursor_request, CURSOR_IMAGE | CURSOR_MOVE, d.seat.x / 256, d.seat.y / 256, cursor.handle)
+            }
+            changed = true
+        }
+        if update(mut d, width, height, from_client) { changed = true }
+        if changed && visible {
+            compose(d.clients, d.seat.window, Screen { pixels: frame, width: width, height: height })
+            flip(card, picture, frame, dirty)
+            changed = false
+        }
+        deliver(mut d)
+
+        // The bus, the devices, the listening socket and the clients.
+        let watched: Vec<i32> = [Bus.descriptor(login.bus)]
+        // A device that was taken away only reports errors; poll skips negative numbers.
+        for device in inputs { watched.push(if visible { device.fd } else { -1 }) }
+        let listen_at = watched.len()
+        watched.push(listen_fd)
+        for c in d.clients { watched.push(c.fd) }
+        let ready = wait(set, watched.view_of(), 1000)
+
+        if visible {
+            for i in 0..inputs.len() {
+                if !ready[i + 1] { continue }
+                loop {
+                    if Sys.read(inputs[i].fd, event, 24) != 24 { break }
+                    let kind = get(event, 4) % 65536
+                    let code = get(event, 4) / 65536
+                    let value = get(event, 5)
+                    let touch = inputs[i].touch
+                    let time = (get_long(event, 0) * 1000 + get_long(event, 1) / 1000) % 0x100000000
+                    let actions = translate(kind, code, signed(value), time.to_u32(), mut touch, mut user)
+                    inputs[i] = Device { major: inputs[i].major, minor: inputs[i].minor, fd: inputs[i].fd, touch: touch }
+                    for action in actions {
+                        if action.kind == LEAVE {
+                            set_cursor(card, output, cursor_request, CURSOR_IMAGE, 0, 0, 0)
+                            if had { let _ = show(card, output, get(before, 4), before + MODE_AT * 4) }
+                            for c in mut d.clients { drop_client(mut c) }
+                            if !screenshot.is_empty() { save(Screen { pixels: frame, width: width, height: height }, screenshot)? }
+                            let _ = Bus.disconnect(login.bus)
+                            return 0
+                        } else if action.kind == SWITCH {
+                            let _ = Bus.call(login.bus, c"org.freedesktop.login1", c"/org/freedesktop/login1/seat/self", c"org.freedesktop.login1.Seat", c"SwitchTo", 0, 0, c"u", action.first, 0)
+                        } else if act(mut d, keyboard, action) {
+                            set_cursor(card, output, cursor_request, CURSOR_MOVE, d.seat.x / 256, d.seat.y / 256, 0)
+                        }
+                    }
+                    // Keys and clicks may move the focus or a window.
+                    if kind == EV_KEY { changed = true }
+                    continue()
+                }
+            }
+        }
+        if serve_ready(mut d, listen_fd, watched.view_of(), ready, listen_at, from_client) { changed = true }
+        if reap(mut d) { changed = true }
+        continue()
+    }
+    0
+}
+
+test "the Spanish keymap is built and tracks Shift" {
+    provide { std.Unsafe } {
+        provide { Sys } {
+            provide { Xkb } {
+                let seat = Seat { width: 960, height: 540 }
+                let keyboard = make_keymap(mut seat)
+                assert keyboard != 0 && seat.keymap_fd >= 0 && seat.keymap_size > 1000
+                // Left Shift is evdev 42.
+                let _ = Xkb.update_key(keyboard, 50, 1)
+                assert Xkb.modifiers(keyboard, 1) != 0
+            }
+        }
+    }
+}

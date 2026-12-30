@@ -17,6 +17,15 @@ struct Surface {
     /// Covered by a maximized window.
     hidden: bool = false
     title: str = ""
+    /// Where a free window is and how big: its content, the title bar goes above. A zero
+    /// width means it has not been placed yet.
+    float_x: u32 = 0
+    float_y: u32 = 0
+    float_width: u32 = 0
+    float_height: u32 = 0
+    /// Higher is in front.
+    stack: u32 = 0
+    sent_states: u32 = 0
     app_id: str = ""
     minimized: bool = false
     /// Menus: the popup object, its place among them and what it hangs from.
@@ -165,7 +174,7 @@ fn position(sf: Surface, reserved: u32, screen_width: u32, screen_height: u32) -
 }
 
 /// Positions every surface and tells each window its size and whether it has the keyboard.
-fn arrange(mut clients: Vec<Client>, focused: Target, maximized: Target, width: u32, height: u32, mut next_order: u32) {
+fn arrange(mut clients: Vec<Client>, focused: Target, maximized: Target, width: u32, height: u32, tiling: bool, mut next_order: u32) {
     for c in mut clients {
         for sf in mut c.surfaces {
             if sf.toplevel != 0 && sf.committed && sf.order == 0 {
@@ -183,17 +192,25 @@ fn arrange(mut clients: Vec<Client>, focused: Target, maximized: Target, width: 
             if sf.toplevel != 0 && sf.order != 0 && !sf.minimized {
                 let big = maximized.client == c.id && maximized.surface == sf.id
                 sf.hidden = maximized.client != 0 && !big
-                let frame = if big { tile(0, 1, reserved, width, usable) } else { tile(place_of(orders, sf.order), orders.len().to_u32(), reserved, width, usable) }
                 let title: u32 = if sf.decorated { TITLE } else { 0 }
-                let area = Area { x: frame.x, y: frame.y + title, width: frame.width, height: less(frame.height, title) }
+                if sf.float_width == 0 { place_new(mut sf, reserved, width, usable) }
+                let filled = big || tiling
+                let area = if filled {
+                    let frame = if big { tile(0, 1, reserved, width, usable) } else { tile(place_of(orders, sf.order), orders.len().to_u32(), reserved, width, usable) }
+                    Area { x: frame.x, y: frame.y + title, width: frame.width, height: less(frame.height, title) }
+                } else {
+                    Area { x: sf.float_x, y: sf.float_y, width: sf.float_width, height: sf.float_height }
+                }
                 sf.x = area.x
                 sf.y = area.y
                 let active = focused.client == c.id && focused.surface == sf.id
-                if area.width != sf.sent_width || area.height != sf.sent_height || active != sf.focused_sent {
-                    configure_window(mut c.out, sf.toplevel, sf.xdg, area, active)
+                // Bits: activated, and filling a space it did not choose.
+                let states: u32 = (if active { 1 } else { 0 }) + (if filled { 2 } else { 0 })
+                if area.width != sf.sent_width || area.height != sf.sent_height || states != sf.sent_states {
+                    configure_window(mut c.out, sf.toplevel, sf.xdg, area, states)
                     sf.sent_width = area.width
                     sf.sent_height = area.height
-                    sf.focused_sent = active
+                    sf.sent_states = states
                 }
             } else if sf.role != 0 {
                 // The screen may have changed size since this surface was told its own.
@@ -213,24 +230,81 @@ fn arrange(mut clients: Vec<Client>, focused: Target, maximized: Target, width: 
     }
 }
 
-/// `xdg_toplevel.configure` with the maximized (and maybe activated) state, then
+/// `xdg_toplevel.configure` with its states (1 is maximized and 4 activated), then
 /// `xdg_surface.configure`.
-fn configure_window(mut out: std.bytes.Bytes, toplevel: u32, xdg: u32, area: Area, active: bool) {
-    if active {
+fn configure_window(mut out: std.bytes.Bytes, toplevel: u32, xdg: u32, area: Area, states: u32) {
+    if states == 3 {
         message(mut out, toplevel, 0, [area.width, area.height, 8, 1, 4])
-    } else {
+    } else if states == 2 {
         message(mut out, toplevel, 0, [area.width, area.height, 4, 1])
+    } else if states == 1 {
+        message(mut out, toplevel, 0, [area.width, area.height, 4, 4])
+    } else {
+        message(mut out, toplevel, 0, [area.width, area.height, 0])
     }
     message(mut out, xdg, 0, [1])
+}
+
+/// Gives a new free window its size and a place a step away from the previous one.
+fn place_new(mut sf: Surface, top: u32, screen_width: u32, usable: u32) {
+    let title: u32 = if sf.decorated { TITLE } else { 0 }
+    let room = less(usable, top + title)
+    sf.float_width = screen_width * 3 / 5
+    sf.float_height = room * 7 / 10
+    let step = less(sf.order, 1) % 6
+    sf.float_x = screen_width / 10 + step * 40
+    sf.float_y = top + title + 20 + step * 32
+}
+
+/// The windows on screen, the one at the back first.
+fn stacked(clients: Vec<Client>) -> Vec<Target> {
+    let levels: Vec<u32> = []
+    for c in clients {
+        for sf in c.surfaces {
+            if sf.toplevel != 0 && sf.mapped && !sf.hidden && !sf.minimized { levels.push(sf.stack) }
+        }
+    }
+    levels.sort()
+    let found: Vec<Target> = []
+    let last: Option<u32> = .None
+    for level in levels {
+        // Windows never raised share a level; take each level once.
+        if last == .Some(level) { continue }
+        last = .Some(level)
+        for c in clients {
+            for sf in c.surfaces {
+                if sf.stack == level && sf.toplevel != 0 && sf.mapped && !sf.hidden && !sf.minimized {
+                    found.push(Target { client: c.id, surface: sf.id })
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Brings the window to the front.
+fn raise(mut clients: Vec<Client>, window: Target, mut top: u32) {
+    for c in mut clients {
+        if c.id != window.client { continue }
+        for sf in mut c.surfaces {
+            if sf.id == window.surface && sf.toplevel != 0 {
+                top += 1
+                sf.stack = top
+            }
+        }
+    }
 }
 
 /// Paints everything: wallpaper, windows, then bars and menus.
 fn compose(clients: Vec<Client>, focused: Target, screen: Screen) needs { std.Unsafe } {
     fill(screen, Area { x: 0, y: 0, width: screen.width, height: screen.height }, BACKGROUND)
     paint_layer(clients, 0, screen)
-    for c in clients {
-        for sf in c.surfaces {
-            if sf.mapped && sf.toplevel != 0 && !sf.hidden && !sf.minimized { paint_window(sf, focused.client == c.id && focused.surface == sf.id, screen) }
+    for window in stacked(clients) {
+        for c in clients {
+            if c.id != window.client { continue }
+            for sf in c.surfaces {
+                if sf.id == window.surface { paint_window(sf, focused == window, screen) }
+            }
         }
     }
     for layer in 1..LAYERS { paint_layer(clients, layer, screen) }

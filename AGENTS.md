@@ -122,6 +122,16 @@ which produces an `EVENT_TICK`.
 - Testing menus: `WM_CLICK` on an app's menu button. Testing the clipboard: two small GTK4
   apps in Python, one `set`s and one `read_text_async`s.
 
+## Driving the screen
+
+- `compositor/native.blood`: logind `TakeControl`/`TakeDevice` over sd-bus, DRM dumb buffers,
+  evdev and xkbcommon. It only runs from a text console, so ask the user to try it.
+- A panel that refreshes itself shows old pixels until `DRM_IOCTL_MODE_DIRTYFB`.
+- `SET_MASTER` is not needed, nor allowed, on a descriptor lent by logind.
+- While we hold the session the kernel ignores Ctrl+Alt+Fn: we call `Seat.SwitchTo`.
+- C variadic functions work when declared with fixed arguments of integer and pointer size.
+- A function name must be unique across the files of a namespace.
+
 ## Testing the dock
 
 It needs a compositor that lists windows, which KWin does not. Run a headless labwc:
