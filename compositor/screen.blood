@@ -54,6 +54,8 @@ struct Surface {
     popup_y: u32 = 0
     grabbed: bool = false
     layer: u32 = 0
+    /// A panel that closes when something else is clicked.
+    flyout: bool = false
     anchor: u32 = 0
     want_width: u32 = 0
     want_height: u32 = 0

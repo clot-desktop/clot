@@ -1,4 +1,5 @@
-/// The launcher and the power menu: only one is open, and asking for it again closes it.
+/// The launcher, power and background app menus, and the Wi-Fi and Bluetooth panels: only one is open, and asking for it again
+/// closes it.
 namespace clot
 
 extern service Os {

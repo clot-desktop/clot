@@ -56,7 +56,8 @@ static struct {
     uint32_t keys[64][2];
     unsigned key_head, key_tail;
     int running, dirty, configured;
-    uint32_t mode; /* 0 bar, 1 centered window, 2 wallpaper, 3 notifications, 4 dock */
+    uint32_t mode; /* 0 bar, 1 centered window, 2 wallpaper, 3 notifications, 4 dock,
+                    * 5 panel under the bar */
     uint32_t reserve; /* dock only: space kept free for it */
     struct zwlr_foreign_toplevel_manager_v1 *toplevels;
     struct window windows[MAX_WINDOWS];
@@ -122,6 +123,34 @@ void bar_spawn(const uint8_t *s, size_t n) {
     }
     if (child > 0) waitpid(child, NULL, 0);
     free(cmd);
+}
+
+/* Runs a program with no shell, without waiting or leaving zombies. `args` are the program
+ * and its arguments separated by NULs; `input` is written to it, so that a password never
+ * shows in the process list. */
+void bar_run(const uint8_t *args, size_t n, const uint8_t *input, size_t len) {
+    char line[1024], *argv[16];
+    int argc = 0, fds[2];
+    if (!n || n >= sizeof line || pipe(fds)) return;
+    memcpy(line, args, n);
+    line[n] = 0;
+    for (char *at = line; at < line + n && argc < 15; at += strlen(at) + 1) argv[argc++] = at;
+    argv[argc] = NULL;
+    /* A pipe holds far more than a password: this never blocks. */
+    if (len && len < 512 && write(fds[1], input, len) < 0) perror("pipe");
+    close(fds[1]);
+    pid_t child = fork();
+    if (child == 0) {
+        if (fork() == 0) {
+            setsid();
+            dup2(fds[0], 0);
+            execvp(argv[0], argv);
+            _exit(127);
+        }
+        _exit(0);
+    }
+    close(fds[0]);
+    if (child > 0) waitpid(child, NULL, 0);
 }
 
 static void buffer_release(void *data, struct wl_buffer *buffer) { wl_buffer_destroy(buffer); }
@@ -431,8 +460,8 @@ static void create_surface(uint32_t mode, uint32_t width, uint32_t height) {
     wl_surface_add_listener(bar.surface, &surface_listener, NULL);
     static const uint32_t layers[] = { ZWLR_LAYER_SHELL_V1_LAYER_TOP,
         ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND,
-        ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, ZWLR_LAYER_SHELL_V1_LAYER_TOP };
-    static const char *names[] = { "clot-bar", "clot-launcher", "clot-wallpaper", "clot-notifications", "clot-dock" };
+        ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, ZWLR_LAYER_SHELL_V1_LAYER_TOP, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY };
+    static const char *names[] = { "clot-bar", "clot-launcher", "clot-wallpaper", "clot-notifications", "clot-dock", "clot-flyout", "clot-flyout" };
     uint32_t sides = ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT |
         ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT;
     bar.layer = zwlr_layer_shell_v1_get_layer_surface(bar.layer_shell, bar.surface, NULL,
@@ -453,6 +482,9 @@ static void create_surface(uint32_t mode, uint32_t width, uint32_t height) {
         zwlr_layer_surface_v1_set_anchor(bar.layer, ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM);
         zwlr_layer_surface_v1_set_exclusive_zone(bar.layer, bar.reserve);
     } else {
+        if (mode == 5)
+            zwlr_layer_surface_v1_set_keyboard_interactivity(bar.layer,
+                ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE);
         zwlr_layer_surface_v1_set_anchor(bar.layer, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP |
             ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
         zwlr_layer_surface_v1_set_margin(bar.layer, 8, 8, 0, 0);
@@ -582,6 +614,11 @@ uint32_t bar_next(uint32_t *value, uint32_t *extra) {
                 bar.dirty = 1;
                 return EVENT_TICK;
             }
+        }
+        if (bar.mode == 5 && bar.wake_at && bar_now_ms() >= bar.wake_at) {
+            bar.wake_at = 0;
+            bar.dirty = 1;
+            return EVENT_TICK;
         }
         if (bar.mode == 3) {
             uint32_t id, timeout_ms;

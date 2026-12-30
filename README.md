@@ -29,9 +29,11 @@
 No toolkit: Wayland (`wlr-layer-shell`), cairo and pango through a small C file, everything
 else in Blood.
 
-
 The top bar shows the apps running in the background (their tray icons: left click to open,
-right click for the menu), the network, Bluetooth, volume, battery and clock.
+right click for the menu), the network, Bluetooth, volume, battery and clock. The network
+and Bluetooth icons open a panel under them: a switch, the networks or paired devices, and
+the password right there. Minimized windows stay on the task bar at the bottom.
+
 ## Build
 
 You need [Blood](https://github.com/anomalyco/blood) 0.0.26, Clang, `wayland-client`,

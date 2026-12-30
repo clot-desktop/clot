@@ -417,6 +417,22 @@ fn focus_keyboard(mut clients: Vec<Client>, mut seat: Seat) {
     seat.keys = target
 }
 
+/// A press anywhere but on a panel itself, or on what reserves room (the bar, whose icons
+/// open and close them), asks the panel to close. The press still counts.
+fn dismiss_flyouts(mut clients: Vec<Client>, pressed: Target) {
+    for c in clients {
+        for sf in c.surfaces {
+            if c.id == pressed.client && sf.id == pressed.surface && (sf.flyout || reserves(sf.exclusive)) { return }
+        }
+    }
+    for c in mut clients {
+        for sf in mut c.surfaces {
+            // zwlr_layer_surface_v1.closed
+            if sf.flyout && sf.role != 0 { message(mut c.out, sf.role, 1, []) }
+        }
+    }
+}
+
 fn button(mut clients: Vec<Client>, mut seat: Seat, code: u32, state: u32) {
     seat.serial += 1
     // Letting go ends a drag; the app never saw it begin.
@@ -428,6 +444,7 @@ fn button(mut clients: Vec<Client>, mut seat: Seat, code: u32, state: u32) {
         seat.held = 0
         return
     }
+    if state == 1 { dismiss_flyouts(mut clients, seat.pointer) }
     // A press outside an open menu closes it, and does nothing else.
     if state == 1 && grabbing(clients) is .Some(menu) {
         let on_menu = false

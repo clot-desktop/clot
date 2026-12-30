@@ -265,6 +265,7 @@ fn request(mut c: Client, mut seat: Seat, s: Scratch, m: Message) needs { Sys, s
             if sf.id == a[1] {
                 sf.role = a[0]
                 sf.layer = a[3]
+                sf.flyout = read_string(a, 4) == "clot-flyout"
             }
         }
     } else if kind == LAYER_SURFACE {

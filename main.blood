@@ -12,6 +12,7 @@ extern service Bar {
     fn close() = "bar_close"
     fn spawn(cmd: [u8]) = "bar_spawn"
     fn spawn_self(arg: [u8]) = "bar_spawn_self"
+    fn run(args: [u8], input: [u8]) = "bar_run"
     fn resize(width: u32, height: u32) = "bar_resize"
     fn reserve(pixels: u32) = "bar_reserve"
     fn window_count() -> u32 = "bar_window_count"
@@ -292,6 +293,11 @@ fn click(x: u32, s: State, config: Config, mut status: Status) needs { Bar, std.
         status.ready = false
     }
     if which == 5 { Bar.spawn_self(std.bytes.of_str("power")) }
+    if which == 6 {
+        Bar.spawn_self(std.bytes.of_str("bluetooth"))
+        status.ready = false
+    }
+    if which == 8 { Bar.spawn_self(std.bytes.of_str("wifi")) }
     if which == 7 {
         let i = (x - s.tray_start) / TRAY_WIDTH
         if Bar.tray_activate(i) == 1 { open_tray_menu(i) }
@@ -354,13 +360,15 @@ pub fn main() -> u8 {
                         if toggle_menu("tray") { 0 } else { run_tray_menu(args[1], args[2], config) }
                     }
                 }
-            } else if mode == "launcher" || mode == "power" {
+            } else if mode == "launcher" || mode == "power" || mode == "bluetooth" || mode == "wifi" {
                 provide { std.Unsafe } {
                     provide { Os } {
                         if toggle_menu(mode) {
                             0
                         } else if mode == "launcher" {
                             run_launcher(config)
+                        } else if mode == "bluetooth" || mode == "wifi" {
+                            run_flyout(mode == "wifi", config)
                         } else {
                             run_power(config)
                         }

@@ -187,14 +187,16 @@ It needs a compositor that lists windows, which KWin does not. Run a headless la
 `WLR_BACKENDS=headless WLR_RENDERER=pixman labwc -C <empty dir>` with a private
 `XDG_RUNTIME_DIR`. Put `dock = always` in a temporary `HOME` to snapshot the open panel.
 
-## Testing the tray
+## Testing the tray and the panels
 
 - The bar is the `StatusNotifierWatcher` (`tray.c`). Never call an app back while handling
   its registration: it is waiting for the reply.
 - Test with a small Gio app that exports `/StatusNotifierItem` and a `dbusmenu`, inside the
   private bus. Fake `bluetoothctl` and `wpctl` with scripts first on `PATH`, so tests leave
   the real devices alone.
-
+- `WM_CLICK` only presses the left button, and it types nothing. A click on empty desktop
+  closes an open panel, so do not use one there to wait.
+- Fake `nmcli` the same way. Names of networks and devices never go through a shell.
 
 ## Testing notifications
 
