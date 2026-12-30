@@ -144,6 +144,10 @@ void bar_spawn_self(const uint8_t *s, size_t n) {
     ssize_t len = readlink("/proc/self/exe", exe, sizeof exe - 1);
     if (len < 0) return;
     exe[len] = 0;
+    /* After an update the old file is gone and Linux says so in the name: run the new one. */
+    static const char gone[] = " (deleted)";
+    ssize_t cut = sizeof gone - 1;
+    if (len > cut && !strcmp(exe + len - cut, gone)) exe[len - cut] = 0;
     int out = snprintf(cmd, sizeof cmd, "'%s' %.*s", exe, (int)n, (const char *)s);
     if (out > 0 && out < (int)sizeof cmd) bar_spawn((const uint8_t *)cmd, out);
 }
