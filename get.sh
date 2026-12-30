@@ -1,10 +1,10 @@
 #!/bin/sh
 # Installs or updates Clot:
-#   curl -fsSL https://raw.githubusercontent.com/provingch/clot/main/get.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/clot-desktop/clot/main/get.sh | sh
 # Run it as your own user; it asks for sudo when it needs it. Arch Linux and derivatives.
 set -eu
 
-REPO="${CLOT_REPO:-https://github.com/provingch/clot.git}"
+REPO="${CLOT_REPO:-https://github.com/clot-desktop/clot.git}"
 SRC="${CLOT_SRC:-$HOME/.local/share/clot-src}"
 
 say() { printf '\033[31m::\033[0m %s\n' "$*"; }

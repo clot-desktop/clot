@@ -79,7 +79,7 @@ On Arch Linux and derivatives, one line installs the dependencies and Blood, bui
 and adds the session. Run it again to update.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/provingch/clot/main/get.sh | sh
+curl -fsSL https://raw.githubusercontent.com/clot-desktop/clot/main/get.sh | sh
 ```
 
 By hand, from a clone:
