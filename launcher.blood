@@ -5,6 +5,10 @@ const WIDTH: u32 = 520
 const ROWS: u64 = 10
 const HIGHLIGHT: u32 = 0x191919
 
+/// Where a menu goes: the middle of the screen, or under the `clot` button.
+const AT_CENTER: u32 = 1
+const AT_CORNER: u32 = 6
+
 const KEY_BACKSPACE: u32 = 0xff08
 const KEY_RETURN: u32 = 0xff0d
 const KEY_KEYPAD_ENTER: u32 = 0xff8d
@@ -170,9 +174,9 @@ fn pick(apps: Vec<App>, found: Vec<u64>, i: u64, mut armed: u64) needs { Bar } {
     Bar.close()
 }
 
-/// A centered list that filters as you type.
-fn run_menu(apps: Vec<App>, hint: str, rows: u64, accent: u32) -> u8 needs { Bar } {
-    if Bar.open(1, WIDTH, menu_height(rows)) != 0 { return 1 }
+/// A list that filters as you type. `place` is the surface mode of `bar_open`.
+fn run_menu(place: u32, apps: Vec<App>, hint: str, rows: u64, accent: u32) -> u8 needs { Bar } {
+    if Bar.open(place, WIDTH, menu_height(rows)) != 0 { return 1 }
     let query = ""
     let found = matches(apps, query)
     let selected: u64 = 0
@@ -224,7 +228,7 @@ fn run_menu(apps: Vec<App>, hint: str, rows: u64, accent: u32) -> u8 needs { Bar
 }
 
 fn run_launcher(config: Config) -> u8 needs { Bar, std.sys.Fs, std.sys.Env } {
-    run_menu(load_apps(config.terminal), "search", ROWS, config.accent)
+    run_menu(AT_CORNER, load_apps(config.terminal), "search", ROWS, config.accent)
 }
 
 fn power_entries() -> Vec<App> {
@@ -238,7 +242,7 @@ fn power_entries() -> Vec<App> {
 }
 
 fn run_power(config: Config) -> u8 needs { Bar } {
-    run_menu(power_entries(), "power", 4, config.accent)
+    run_menu(AT_CENTER, power_entries(), "power", 4, config.accent)
 }
 
 test "anything that ends the session asks twice" {

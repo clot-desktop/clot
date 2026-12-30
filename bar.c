@@ -57,7 +57,7 @@ static struct {
     unsigned key_head, key_tail;
     int running, dirty, configured;
     uint32_t mode; /* 0 bar, 1 centered window, 2 wallpaper, 3 notifications, 4 dock,
-                    * 5 panel under the bar */
+                    * 5 panel under the bar, 6 menu under the start button */
     uint32_t reserve; /* dock only: space kept free for it */
     struct zwlr_foreign_toplevel_manager_v1 *toplevels;
     struct window windows[MAX_WINDOWS];
@@ -481,6 +481,13 @@ static void create_surface(uint32_t mode, uint32_t width, uint32_t height) {
         /* Anchored to one edge only, so it floats centered. */
         zwlr_layer_surface_v1_set_anchor(bar.layer, ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM);
         zwlr_layer_surface_v1_set_exclusive_zone(bar.layer, bar.reserve);
+    } else if (mode == 6) {
+        /* Like a panel: it closes when something else is clicked. */
+        zwlr_layer_surface_v1_set_keyboard_interactivity(bar.layer,
+            ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE);
+        zwlr_layer_surface_v1_set_anchor(bar.layer, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP |
+            ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT);
+        zwlr_layer_surface_v1_set_margin(bar.layer, 8, 0, 0, 8);
     } else {
         if (mode == 5)
             zwlr_layer_surface_v1_set_keyboard_interactivity(bar.layer,
