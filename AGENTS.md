@@ -189,6 +189,13 @@ Git tag.
   all it declares must be in the namespace of the same name.
 - The app needs `allow_ffi: true` on that `Dep`; `blood pkg lock` pins commit and hash.
 
+## File dialogs
+
+Apps ask `xdg-desktop-portal` for them. Its services are started by systemd, so the session
+tells them the Wayland socket and restarts them (`compositor/start.sh`), and
+`session/clot-portals.conf` picks who draws. The user manager is shared by all of a user's
+sessions.
+
 ## Testing the dock
 
 It needs a compositor that lists windows, which KWin does not. Run a headless labwc:

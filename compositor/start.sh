@@ -22,7 +22,27 @@ for old in "$log" "${log%.log}-pieces.log"; do
 done
 pids=""
 : >"${log%.log}-pieces.log"
-trap 'kill $pids 2>/dev/null || true; rm -f "$socket"' EXIT
+# Apps with their own title bar (Firefox, GTK) show the buttons this setting names, and by
+# default only close. Ours has all three while the session lasts.
+layout_key="org.gnome.desktop.wm.preferences button-layout"
+layout="$(gsettings get $layout_key 2>/dev/null)" || layout=""
+[ -z "$layout" ] || gsettings set $layout_key 'appmenu:minimize,maximize,close' || true
+trap 'kill $pids 2>/dev/null || true; rm -f "$socket"
+    leave_portals
+    [ -z "$layout" ] || gsettings set $layout_key "$layout" || true' EXIT
+# File dialogs and the like are drawn by services that systemd and D-Bus start, not us: they
+# must be told where the screen is, and whatever already runs has to start over.
+portals="xdg-desktop-portal.service xdg-desktop-portal-gtk.service plasma-xdg-desktop-portal-kde.service"
+restart_portals() {
+    systemctl --user reset-failed $portals 2>/dev/null || true
+    systemctl --user stop $portals 2>/dev/null || true
+}
+leave_portals() {
+    systemctl --user unset-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE QT_QPA_PLATFORM 2>/dev/null || true
+    restart_portals
+}
+# Logging out stops the script too: leave through the trap above.
+trap 'exit 0' HUP INT TERM
 # Programs the compositor starts for a shortcut inherit these.
 export XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=clot CLOT_BIN="$clot"
 export QT_QPA_PLATFORM=wayland GSK_RENDERER=cairo GDK_DISABLE=vulkan,gl
@@ -37,6 +57,8 @@ done
 export WAYLAND_DISPLAY="$socket"
 # The power menu logs out by stopping this.
 export CLOT_WM_PID="$server"
+dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE QT_QPA_PLATFORM || true
+restart_portals
 for piece in wallpaper "" dock notify; do
     # Why a piece stopped is worth keeping: it goes next to the compositor's log.
     { code=0; "$clot" $piece || code=$?; echo "clot ${piece:-bar} ended with $code"; } >>"${log%.log}-pieces.log" 2>&1 &

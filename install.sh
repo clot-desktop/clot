@@ -6,6 +6,7 @@ if [ "${1:-}" = remove ]; then
     rm -f /usr/local/bin/clot /usr/share/wayland-sessions/clot.desktop
     rm -f /usr/local/bin/clot-wm /usr/local/bin/clot-wm-session /usr/share/wayland-sessions/clot-wm.desktop
     rm -rf /usr/local/share/clot
+    rm -f /usr/share/xdg-desktop-portal/clot-portals.conf
     echo "Clot removed (labwc stays installed)."
     exit 0
 fi
@@ -16,6 +17,7 @@ else
     command -v labwc >/dev/null || { echo "install labwc first" >&2; exit 1; }
 fi
 install -Dm755 clot /usr/local/bin/clot
+install -Dm644 session/clot-portals.conf /usr/share/xdg-desktop-portal/clot-portals.conf
 for f in autostart environment rc.xml themerc-override; do
     install -Dm644 "session/$f" "/usr/local/share/clot/labwc/$f"
 done
