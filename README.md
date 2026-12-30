@@ -134,6 +134,13 @@ It can also drive the screen itself, without another window manager: from a text
 <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>Backspace</kbd>. This is very new, and it stops by
 itself after three minutes unless `CLOT_SECONDS=0`.
 
+Pointer speed there is set in `~/.config/clot/config`, in percent:
+
+```
+touchpad_speed = 100
+mouse_speed = 100
+```
+
 It does not yet share the clipboard with the outer desktop or drag
 and drop, and apps have to draw in software.
 

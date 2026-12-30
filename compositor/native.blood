@@ -17,6 +17,8 @@ const CURSOR_IMAGE: u32 = 1
 const CURSOR_MOVE: u32 = 2
 const CURSOR_SIZE: u32 = 64
 const PLUGGED: u32 = 1
+/// `EVIOCGABS(ABS_X)`: the range and resolution of a touchpad.
+const ABS_INFO_X: u64 = 0x80184540
 /// Words in `drm_mode_crtc`, where its mode starts and how long the mode is.
 const CRTC_WORDS: u64 = 26
 const MODE_AT: u64 = 9
@@ -263,7 +265,7 @@ fn serve_bus(login: Login, slot: u64, mut visible: bool, mut returned: bool, mut
                         let d = inputs[i]
                         if d.major == major && d.minor == minor {
                             let _ = Sys.close(d.fd)
-                            inputs[i] = Device { major: major, minor: minor, fd: fd }
+                            inputs[i] = Device { major: major, minor: minor, fd: fd, touch: Touch { units: d.touch.units } }
                         }
                     }
                 }
@@ -287,6 +289,31 @@ fn parse_seconds(text: str) -> u32 {
     }
 }
 
+/// `touchpad_speed` and `mouse_speed` from the text of `~/.config/clot/config`, as
+/// percentages between 10 and 400.
+fn parse_speeds(text: str) -> (u32, u32) {
+    let touchpad: u32 = 100
+    let mouse: u32 = 100
+    for line in text.lines() {
+        let parts = line.split("=")
+        if parts.len() != 2 { continue }
+        let value = parse_seconds(parts[1].trim().clone())
+        if value < 10 || value > 400 { continue }
+        if parts[0].trim() == "touchpad_speed" { touchpad = value }
+        if parts[0].trim() == "mouse_speed" { mouse = value }
+    }
+    (touchpad, mouse)
+}
+
+fn load_speeds() -> (u32, u32) needs { std.sys.Fs, std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    try {
+        parse_speeds(std.sys.Fs.read_text(std.path.join(home, ".config/clot/config"))?)
+    } catch {
+        _ => parse_speeds("")
+    }
+}
+
 /// The user's keymap in a shared memory file, as apps expect it. `XKB_DEFAULT_LAYOUT`
 /// picks the layout.
 fn make_keymap(mut seat: Seat) -> u64 needs { Sys, Xkb, std.Unsafe } {
@@ -306,7 +333,7 @@ fn make_keymap(mut seat: Seat) -> u64 needs { Sys, Xkb, std.Unsafe } {
     Xkb.state(keymap)
 }
 
-fn serve_screen(path: str, screenshot: str, seconds: u32) -> u8 needs { Sys, Bus, Xkb, std.Unsafe, std.os.Libc, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.os.Errno } {
+fn serve_screen(path: str, screenshot: str, seconds: u32, speeds: (u32, u32)) -> u8 needs { Sys, Bus, Xkb, std.Unsafe, std.os.Libc, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.os.Errno } {
     if seconds > 0 { let _ = Sys.alarm(seconds) }
     let .Some(login) = connect() else { return 1 }
     let card: i32 = -1
@@ -331,7 +358,12 @@ fn serve_screen(path: str, screenshot: str, seconds: u32) -> u8 needs { Sys, Bus
     for i in 0..32 {
         let minor: u32 = INPUT_MINOR + i.to_u32()
         let fd = borrow_device(login, INPUT_MAJOR, minor)
-        if fd >= 0 { inputs.push(Device { major: INPUT_MAJOR, minor: minor, fd: fd }) }
+        if fd < 0 { continue }
+        // struct input_absinfo: the sixth number is units per millimetre. A mouse has no
+        // position to ask about.
+        let info = zeroed(6)
+        let units: u32 = if Sys.ioctl(fd, ABS_INFO_X, info) == 0 && get(info, 5) > 0 { get(info, 5) } else { 30 }
+        inputs.push(Device { major: INPUT_MAJOR, minor: minor, fd: fd, touch: Touch { units: units } })
     }
     if inputs.is_empty() {
         std.sys.Stdio.eprintln("logind did not give us any input device")
@@ -374,7 +406,7 @@ fn serve_screen(path: str, screenshot: str, seconds: u32) -> u8 needs { Sys, Bus
     let event = zeroed(6)
     let slot = zeroed(2)
     let from_client = scratch()
-    let user = User {}
+    let user = User { touchpad_speed: speeds.0, mouse_speed: speeds.1 }
     let visible = true
     let returned = false
     let changed = true
@@ -382,7 +414,8 @@ fn serve_screen(path: str, screenshot: str, seconds: u32) -> u8 needs { Sys, Bus
         if !serve_bus(login, slot, mut visible, mut returned, mut inputs) { break }
         if returned {
             returned = false
-            user = User {}
+            user.control = false
+            user.alt = false
             // Ctrl and Alt were let go while another console had the keyboard.
             for code in [KEY_LEFTCTRL, KEY_RIGHTCTRL, KEY_LEFTALT, KEY_RIGHTALT] {
                 let _ = act(mut d, keyboard, Input { kind: KEY, time: d.seat.time, first: code, second: 0 })
@@ -462,4 +495,9 @@ test "the Spanish keymap is built and tracks Shift" {
             }
         }
     }
+}
+
+test "reads the pointer speeds and ignores bad ones" {
+    assert parse_speeds("touchpad_speed = 70\nmouse_speed=150\n") == (70, 150)
+    assert parse_speeds("touchpad_speed = 9000\nmouse_speed = fast") == (100, 100)
 }

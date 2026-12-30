@@ -28,7 +28,8 @@ const KEY: u32 = 4
 const LEAVE: u32 = 5
 const SWITCH: u32 = 6
 
-/// `first` and `second` mean: dx and dy, button and state, amount, key and state, console.
+/// `first` and `second` mean: dx and dy or the scroll amount (24.8 fixed point), button and
+/// state, key and state, console.
 @derive(Copy)
 struct Input { kind: u32, time: u32, first: u32 = 0, second: u32 = 0 }
 
@@ -44,11 +45,32 @@ struct Touch {
     started: u32 = 0
     travelled: u32 = 0
     down: bool = false
+    /// Sensor units in a millimetre.
+    units: u32 = 30
 }
+
+/// Screen pixels for a millimetre of finger at normal speed.
+const PIXELS_PER_MM: i32 = 14
 
 /// Modifiers held, to catch our own shortcuts.
 @derive(Copy)
-struct User { control: bool = false, alt: bool = false }
+struct User {
+    control: bool = false
+    alt: bool = false
+    /// Percentages, from the config file.
+    touchpad_speed: u32 = 100
+    mouse_speed: u32 = 100
+}
+
+/// A finger's movement in pixels (24.8 fixed point): slow movements are finer, quick ones
+/// go further.
+fn finger_motion(delta: i32, units: u32, speed: u32) -> i32 {
+    let size = if delta < 0 { -delta } else { delta }
+    let per_mm = units.to_i32()
+    // Percent: 60 when barely moving, up to 260 past 1.7 millimetres an event.
+    let curve = 60 + min(wrapped(size * 120 / per_mm), 200).to_i32()
+    delta * 256 * PIXELS_PER_MM / per_mm * curve / 100 * speed.to_i32() / 100
+}
 
 /// Numbers that arrive as `u32` but mean negative values too go back and forth.
 fn wrapped(n: i32) -> u32 {
@@ -62,13 +84,13 @@ fn translate(kind: u32, code: u32, value: i32, time: u32, mut touch: Touch, mut 
     let dy: i32 = 0
     if kind == EV_KEY && code == BTN_TOUCH {
         if value == 1 {
-            touch = Touch { started: time, down: true, two: touch.two }
+            touch = Touch { started: time, down: true, two: touch.two, units: touch.units }
         } else {
             if touch.down && !touch.two && touch.travelled <= TAP_SLACK && time - touch.started <= TAP_MS {
                 found.push(Input { kind: BUTTON, time: time, first: BTN_LEFT, second: 1 })
                 found.push(Input { kind: BUTTON, time: time, first: BTN_LEFT, second: 0 })
             }
-            touch = Touch {}
+            touch = Touch { units: touch.units }
         }
     } else if kind == EV_KEY && (code == BTN_TOOL_FINGER || code == BTN_TOOL_DOUBLETAP) {
         if value == 1 {
@@ -101,7 +123,7 @@ fn translate(kind: u32, code: u32, value: i32, time: u32, mut touch: Touch, mut 
         if code == 0 { dx = value }
         if code == 1 { dy = value }
         // A wheel notch up is positive; on the screen that scrolls towards negative.
-        if code == REL_WHEEL { found.push(Input { kind: SCROLL, time: time, first: wrapped(-value * 15) }) }
+        if code == REL_WHEEL { found.push(Input { kind: SCROLL, time: time, first: wrapped(-value * 15 * 256) }) }
     } else if kind == EV_ABS && code == 0 {
         if touch.has_x { dx = value - touch.x }
         touch.x = value
@@ -117,19 +139,24 @@ fn translate(kind: u32, code: u32, value: i32, time: u32, mut touch: Touch, mut 
             touch.travelled += far
         }
         if touch.two {
-            if dy != 0 { found.push(Input { kind: SCROLL, time: time, first: wrapped(dy / 4) }) }
+            // Three pixels of scrolling for a millimetre of fingers.
+            if dy != 0 { found.push(Input { kind: SCROLL, time: time, first: wrapped(dy * 768 / touch.units.to_i32()) }) }
         } else {
-            found.push(Input { kind: MOTION, time: time, first: wrapped(dx), second: wrapped(dy) })
+            // A mouse counts in its own steps; a touchpad goes through the curve.
+            let finger = kind == EV_ABS
+            let across = if finger { finger_motion(dx, touch.units, user.touchpad_speed) } else { dx * 256 * user.mouse_speed.to_i32() / 100 }
+            let along = if finger { finger_motion(dy, touch.units, user.touchpad_speed) } else { dy * 256 * user.mouse_speed.to_i32() / 100 }
+            found.push(Input { kind: MOTION, time: time, first: wrapped(across), second: wrapped(along) })
         }
     }
     found
 }
 
-/// The pointer in 24.8 fixed point, moved by `by` pixels and kept on the screen.
+/// The pointer in 24.8 fixed point, moved and kept on the screen.
 fn nudge(at: u32, by: i32, limit: u32) -> u32 {
-    let next = (at / 256).to_i32() + by
-    let most = less(limit, 1)
-    if next < 0 { 0 } else { min(next.to_u32(), most) * 256 }
+    let next = at.to_i32() + by
+    let most = less(limit, 1) * 256
+    if next < 0 { 0 } else { min(next.to_u32(), most) }
 }
 
 /// Carries out a motion, button, scroll or key. True if the pointer moved.
@@ -149,7 +176,7 @@ fn act(mut d: Desktop, keyboard: u64, action: Input) -> bool needs { Xkb, std.Un
         for c in mut d.clients {
             if c.id == d.seat.pointer.client && c.pointer != 0 {
                 // wl_pointer.axis(time, vertical, amount in fixed point)
-                message(mut c.out, c.pointer, 4, [action.time, 0, wrapped(signed(action.first) * 256)])
+                message(mut c.out, c.pointer, 4, [action.time, 0, action.first])
             }
         }
     } else if action.kind == KEY {
@@ -197,7 +224,7 @@ test "movement, scrolling and our shortcuts" {
     let touch = Touch {}
     let user = User {}
     let moved = translate(EV_REL, 0, -3, 1, mut touch, mut user)
-    assert moved[0].kind == MOTION && signed(moved[0].first) == -3
+    assert moved[0].kind == MOTION && signed(moved[0].first) == -3 * 256
     let _ = translate(EV_KEY, BTN_TOOL_DOUBLETAP, 1, 1, mut touch, mut user)
     let _ = translate(EV_ABS, 1, 100, 1, mut touch, mut user)
     assert translate(EV_ABS, 1, 140, 2, mut touch, mut user)[0].kind == SCROLL
@@ -205,8 +232,18 @@ test "movement, scrolling and our shortcuts" {
     let _ = translate(EV_KEY, KEY_LEFTALT, 1, 3, mut touch, mut user)
     assert translate(EV_KEY, KEY_BACKSPACE, 1, 3, mut touch, mut user)[0].kind == LEAVE
     assert translate(EV_KEY, 62, 1, 3, mut touch, mut user)[0].first == 4
-    assert nudge(10 * 256, -50, 960) == 0
-    assert nudge(950 * 256, 50, 960) == 959 * 256
+    assert nudge(10 * 256, -50 * 256, 960) == 0
+    assert nudge(950 * 256, 50 * 256, 960) == 959 * 256
+}
+
+test "the touchpad is finer when slow and follows the speed setting" {
+    // 30 units are a millimetre.
+    // A millimetre in one event is a brisk movement: about 25 pixels.
+    assert finger_motion(30, 30, 100) / 256 == 25
+    assert finger_motion(3, 30, 100) * 10 < finger_motion(30, 30, 100)
+    assert finger_motion(90, 30, 100) > 3 * finger_motion(30, 30, 100)
+    assert finger_motion(30, 30, 50) == finger_motion(30, 30, 100) / 2
+    assert finger_motion(-30, 30, 100) == -finger_motion(30, 30, 100)
 }
 
 test "pressing the pad does not also tap" {

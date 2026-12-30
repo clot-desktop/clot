@@ -270,7 +270,7 @@ pub fn main() -> u8 {
                             try {
                                 if own {
                                     let seconds = std.sys.Env.var("WM_SECONDS") ?? "0"
-                                    serve_screen(args[at], screenshot, parse_seconds(seconds))?
+                                    serve_screen(args[at], screenshot, parse_seconds(seconds), load_speeds())?
                                 } else {
                                     let .Some(host) = host_socket() else { return 2 }
                                     serve(host, args[at], screenshot, std.sys.Env.var("WM_CLICK") ?? "", std.sys.Env.var("WM_DEBUG").is_some())?
