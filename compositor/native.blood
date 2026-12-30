@@ -634,7 +634,9 @@ fn serve_screen(path: str, screenshot: str, seconds: u32, speeds: (u32, u32)) ->
         run_asked(mut d, path)
         deliver(mut d)
         if view.pending && now_us(clock) >= view.since + FLIP_TIMEOUT_US { view.pending = false }
-        let moving = animate_all(mut d.clients, now_ms(mut d))
+        let now = now_ms(mut d)
+        let moving = animate_all(mut d.clients, now)
+        if animate_preview(mut d.preview, d.clients, d.seat, now) { moving = true }
         if moving { changed = true }
         // While a frame waits for the refresh, changes pile up and go out in the next one.
         if changed && visible && !view.pending {

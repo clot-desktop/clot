@@ -9,6 +9,8 @@ const PLANE: u32 = 0
 const WINDOW_ITEM: u32 = 1
 const CHILD: u32 = 2
 const MENU: u32 = 3
+/// The outline of where a dragged window would land.
+const OUTLINE: u32 = 4
 /// Past this many separate rectangles, one that covers them all is cheaper.
 const MAX_RECTS: u64 = 8
 
@@ -193,6 +195,10 @@ fn cover_of(clients: Vec<Client>, item: Item) -> Area {
 
 fn draw_item(clients: Vec<Client>, item: Item, whole: Screen) needs { Sys, std.Unsafe } {
     let screen = Screen { pixels: whole.pixels, width: whole.width, height: whole.height, clip: whole.clip, alpha: item.shade, down: sunk(item.shade) }
+    if item.kind == OUTLINE {
+        paint_preview(item.area, screen)
+        return
+    }
     for c in clients {
         if c.id != item.client { continue }
         for sf in c.surfaces {
@@ -301,6 +307,9 @@ fn forget_changes(mut c: Client) {
 /// nothing if the picture is the same. With `all`, everything is drawn.
 fn redraw(mut d: Desktop, screen: Screen, all: bool) -> Vec<Area> needs { Sys, std.Unsafe } {
     let scene = scene_of(d.clients, d.seat.window)
+    // Over the windows: the one being dragged is often bigger than where it would land.
+    let outline = d.preview.area
+    if d.preview.hint != 0 { scene.push(Item { client: 0, surface: 0, kind: OUTLINE, area: outline, left: outline.x.to_i32(), top: outline.y.to_i32() }) }
     for i in 0..scene.len() { scene[i].cover = cover_of(d.clients, scene[i]) }
     let bounds = Area { x: 0, y: 0, width: screen.width, height: screen.height }
     let rects: Vec<Area> = []

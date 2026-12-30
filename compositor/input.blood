@@ -11,6 +11,9 @@ struct Drag {
     y: i32 = 0
     from: Area = Area { x: 0, y: 0, width: 0, height: 0 }
     edges: u32 = 0
+    split: Split = Split {}
+    /// The pointer has gone far enough from where it started for this to be a drag.
+    far: bool = false
 }
 
 const MOVING: u32 = 1
@@ -36,6 +39,10 @@ struct Seat {
     /// Free windows by default; Alt+T switches to tiles.
     tiling: bool = false
     drag: Drag = Drag {}
+    /// Between the snapped windows.
+    split: Split = Split {}
+    /// Where the window being dragged would land if let go now.
+    hint: u32 = 0
     /// Buttons held down on an app: it keeps the pointer until they are all let go.
     held: u32 = 0
     /// Keys down on the keyboard, by evdev code.
@@ -104,7 +111,9 @@ fn hit(sf: Surface, x: u32, y: u32) -> bool {
 /// their own title bar get it all round and only outside, so their edges stay theirs; under
 /// our title bar it starts a little inside, with a wider bottom right corner.
 fn edges_at(sf: Surface, x: u32, y: u32) -> u32 {
-    if sf.toplevel == 0 || sf.hidden || sf.minimized || !sf.mapped || sf.sent_states >= 2 { return 0 }
+    if sf.toplevel == 0 || sf.hidden || sf.minimized || !sf.mapped { return 0 }
+    if sf.snap != 0 && !sf.maximized { return snapped_edges(sf, x, y) }
+    if sf.sent_states >= 2 { return 0 }
     let (width, height) = view_size(sf)
     let right = sf.x + width
     let bottom = sf.y + height
@@ -158,7 +167,7 @@ fn start_drag(clients: Vec<Client>, mut seat: Seat, window: Target, mode: u32, e
             if sf.maximized && mode == RESIZING { continue }
             let (width, height) = view_size(sf)
             let from = Area { x: sf.x, y: sf.y, width: width, height: height }
-            seat.drag = Drag { mode: mode, target: window, x: (seat.x / 256).to_i32(), y: (seat.y / 256).to_i32(), from: from, edges: edges }
+            seat.drag = Drag { mode: mode, target: window, x: (seat.x / 256).to_i32(), y: (seat.y / 256).to_i32(), from: from, edges: edges, split: seat.split }
         }
     }
 }
@@ -167,7 +176,8 @@ fn bounded(value: i32, low: u32, high: u32) -> u32 {
     if value < low.to_i32() { low } else { min(value.to_u32(), high) }
 }
 
-/// How far a maximized window must be pulled before it lets go.
+/// How far the pointer must go for a drag to count: a maximized or snapped window lets go
+/// past it, and a window only snaps after it.
 const UNSNAP: i32 = 8
 
 /// Follows the pointer with the window being dragged.
@@ -176,28 +186,43 @@ fn drag_to(mut clients: Vec<Client>, mut seat: Seat) {
     let dx = (seat.x / 256).to_i32() - drag.x
     let dy = (seat.y / 256).to_i32() - drag.y
     let from = drag.from
+    let far = drag.far || dx <= -UNSNAP || dx >= UNSNAP || dy <= -UNSNAP || dy >= UNSNAP
+    seat.drag.far = far
+    seat.hint = 0
     for c in mut clients {
         if c.id != drag.target.client { continue }
         for sf in mut c.surfaces {
             if sf.id != drag.target.surface { continue }
             sf.keep_right = 0
             sf.keep_bottom = 0
-            if sf.maximized {
-                if dx > -UNSNAP && dx < UNSNAP && dy > -UNSNAP && dy < UNSNAP { continue }
+            if drag.mode == RESIZING && sf.snap != 0 && !sf.maximized {
+                // The divider moves, and with it whatever is snapped on the other side.
+                if has(drag.edges, LEFT) || has(drag.edges, RIGHT) { seat.split.x = moved_divider(drag.split.x, dx, seat.width) }
+                if (has(sf.snap, TOP) || has(sf.snap, BOTTOM)) && (has(drag.edges, TOP) || has(drag.edges, BOTTOM)) {
+                    seat.split.y = moved_divider(drag.split.y, dy, seat.height)
+                }
+                continue
+            }
+            if sf.maximized || sf.snap != 0 {
+                if !far { continue }
                 // Back to its own size, with the pointer the same way along its title bar.
                 let now = (seat.x / 256).to_i32()
                 let along = less((drag.x).to_u32(), sf.x) * sf.float_width / std.num.max(from.width, 1)
                 sf.float_x = bounded(now - along.to_i32(), 0, less(seat.width, 40))
                 sf.float_y = bounded(sf.y.to_i32() + dy, TITLE, less(seat.height, 40))
                 sf.maximized = false
+                sf.snap = 0
                 sf.touched = true
-                seat.drag = Drag { mode: MOVING, target: drag.target, x: now, y: (seat.y / 256).to_i32(), from: Area { x: sf.float_x, y: sf.float_y, width: sf.float_width, height: sf.float_height }, edges: 0 }
+                seat.drag = Drag { mode: MOVING, target: drag.target, x: now, y: (seat.y / 256).to_i32(), from: Area { x: sf.float_x, y: sf.float_y, width: sf.float_width, height: sf.float_height }, edges: 0, far: true }
+                // It may have been pulled straight to another edge.
+                seat.hint = zone_at(seat.x / 256, seat.y / 256, seat.width, seat.height)
                 continue
             }
             if drag.mode == MOVING {
                 // Part of the title bar always stays reachable.
                 sf.float_x = bounded(from.x.to_i32() + dx, 0, less(seat.width, 40))
                 sf.float_y = bounded(from.y.to_i32() + dy, TITLE, less(seat.height, 40))
+                if far { seat.hint = zone_at(seat.x / 256, seat.y / 256, seat.width, seat.height) }
                 continue
             }
             let width = from.width.to_i32()
@@ -324,7 +349,7 @@ fn close_focused(mut clients: Vec<Client>, seat: Seat) {
 }
 
 /// Super with a key: Space the launcher, Enter a terminal, Escape the power menu, Q close
-/// the window, Shift+E leave. Alt+J moves the focus, Alt+T tiles, Alt+Q closes. True if
+/// the window, Shift+E leave, the arrows snap it. Alt+J moves the focus, Alt+T tiles, Alt+Q closes. True if
 /// the key was ours.
 fn shortcut(mut clients: Vec<Client>, mut seat: Seat, key: u32) -> bool {
     // Shift is bit 0, Mod1 (Alt) bit 3 and Mod4 (Super) bit 6; keys are evdev codes.
@@ -338,6 +363,8 @@ fn shortcut(mut clients: Vec<Client>, mut seat: Seat, key: u32) -> bool {
             seat.launch = "power"
         } else if key == 16 {
             close_focused(mut clients, seat)
+        } else if key == KEY_UP || key == KEY_LEFT || key == KEY_RIGHT || key == KEY_DOWN {
+            snap_key(mut clients, mut seat, key)
         } else if key == 18 && shift {
             seat.leaving = true
         } else {
@@ -369,7 +396,10 @@ fn shortcut(mut clients: Vec<Client>, mut seat: Seat, key: u32) -> bool {
 }
 
 fn unmaximize_all(mut c: Client) {
-    for sf in mut c.surfaces { sf.maximized = false }
+    for sf in mut c.surfaces {
+        sf.maximized = false
+        sf.snap = 0
+    }
 }
 
 /// Position of the pointer relative to a surface, in the protocol's 24.8 fixed point.
@@ -393,7 +423,10 @@ fn surface_gone(mut seat: Seat, gone: Target) {
         seat.held = 0
     }
     if seat.keys == gone { seat.keys = Target { client: 0, surface: 0 } }
-    if seat.drag.target == gone { seat.drag = Drag {} }
+    if seat.drag.target == gone {
+        seat.drag = Drag {}
+        seat.hint = 0
+    }
 }
 
 /// Moves pointer focus to whatever is under the pointer, or just reports the motion.
@@ -461,8 +494,11 @@ fn button(mut clients: Vec<Client>, mut seat: Seat, code: u32, state: u32) {
         for c in mut clients {
             if c.id == seat.drag.target.client { mark_touched(mut c, seat.drag.target.surface) }
         }
+        if seat.hint != 0 { snap_to(mut clients, mut seat, seat.drag.target, seat.hint) }
         seat.drag = Drag {}
+        seat.hint = 0
         seat.held = 0
+        seat.dirty = true
         return
     }
     if state == 1 { dismiss_flyouts(mut clients, seat.pointer) }
@@ -524,6 +560,7 @@ fn toggle_maximized(mut c: Client, surface: u32) {
     for sf in mut c.surfaces {
         if sf.id != surface { continue }
         sf.maximized = !sf.maximized
+        sf.snap = 0
         sf.touched = true
     }
 }

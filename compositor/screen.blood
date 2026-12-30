@@ -18,6 +18,9 @@ struct Surface {
     hidden: bool = false
     /// Fills the screen; the float fields keep the size it goes back to.
     maximized: bool = false
+    /// The sides of the screen it is snapped to, 0 for none; the float fields keep the size
+    /// it goes back to, as when maximized.
+    snap: u32 = 0
     /// Belongs to another window, so it does not take the app's remembered place.
     dialog: bool = false
     /// The user changed its place or size since it was last written down.
@@ -215,7 +218,7 @@ fn position(sf: Surface, reserved: u32, screen_width: u32, screen_height: u32) -
 }
 
 /// Positions every surface and tells each window its size and whether it has the keyboard.
-fn arrange(mut clients: Vec<Client>, focused: Target, placements: Vec<Placement>, width: u32, height: u32, tiling: bool, mut next_order: u32) {
+fn arrange(mut clients: Vec<Client>, focused: Target, placements: Vec<Placement>, width: u32, height: u32, tiling: bool, split: Split, mut next_order: u32) {
     for c in mut clients {
         for sf in mut c.surfaces {
             if sf.toplevel != 0 && sf.committed && sf.order == 0 {
@@ -244,9 +247,16 @@ fn arrange(mut clients: Vec<Client>, focused: Target, placements: Vec<Placement>
                     place_new(mut sf, reserved, width, usable)
                     recall(mut sf, placements, taken, reserved, width, usable)
                 }
-                let filled = big || tiling
+                let snapped = !tiling && sf.snap != 0
+                let filled = big || tiling || snapped
                 let area = if filled {
-                    let frame = if big { tile(0, 1, reserved, width, usable) } else { tile(place_of(orders, sf.order), orders.len().to_u32(), reserved, width, usable) }
+                    let frame = if big {
+                        tile(0, 1, reserved, width, usable)
+                    } else if snapped {
+                        snapped_frame(sf.snap, split, reserved, width, usable)
+                    } else {
+                        tile(place_of(orders, sf.order), orders.len().to_u32(), reserved, width, usable)
+                    }
                     Area { x: frame.x, y: frame.y + title, width: frame.width, height: less(frame.height, title) }
                 } else {
                     Area { x: sf.float_x, y: sf.float_y, width: sf.float_width, height: sf.float_height }

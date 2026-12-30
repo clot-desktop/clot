@@ -1,0 +1,364 @@
+/// Windows snapped to half the screen or a quarter of it: dragging to an edge, the outline
+/// that shows where they will land, resizing them and Super with the arrows.
+namespace wm
+
+/// A snapped window holds some sides of the screen (`LEFT`, `RIGHT`, `TOP`, `BOTTOM`): one
+/// side is half the screen, two are a quarter. `FULL` stands for maximized.
+const FULL: u32 = 16
+/// Where the dividers start and how close to an edge of the screen they may go, in ten
+/// thousandths of it.
+const HALF: u32 = 5000
+const LEAST: u32 = 2000
+/// How close to the edge of the screen the pointer must get to snap.
+const REACH: u32 = 8
+/// How far outside a snapped window its inner edges can be grabbed.
+const HOLD: u32 = 6
+/// How solid the outline's inside is, out of 256.
+const TINT: u32 = 44
+
+const KEY_UP: u32 = 103
+const KEY_LEFT: u32 = 105
+const KEY_RIGHT: u32 = 106
+const KEY_DOWN: u32 = 108
+
+/// The dividers every snapped window shares, so that resizing one resizes its neighbour.
+@derive(Copy, Eq)
+struct Split { x: u32 = 5000, y: u32 = 5000 }
+
+/// The outline shown while a window is dragged to an edge: it grows out of the window.
+struct Preview {
+    hint: u32 = 0
+    from: Area = Area { x: 0, y: 0, width: 0, height: 0 }
+    to: Area = Area { x: 0, y: 0, width: 0, height: 0 }
+    area: Area = Area { x: 0, y: 0, width: 0, height: 0 }
+    since: u64 = 0
+}
+
+/// Where a window dropped with the pointer at this point lands: 0 for nowhere special.
+fn zone_at(x: u32, y: u32, width: u32, height: u32) -> u32 {
+    let side: u32 = if x < REACH { LEFT } else if x + REACH >= width { RIGHT } else { 0 }
+    if side != 0 {
+        if y < height / 4 { return side + TOP }
+        if y >= height - height / 4 { return side + BOTTOM }
+        return side
+    }
+    let top = y < REACH
+    if !top && y + REACH < height { return 0 }
+    let row = if top { TOP } else { BOTTOM }
+    if x < width / 8 {
+        LEFT + row
+    } else if x >= width - width / 8 {
+        RIGHT + row
+    } else if top {
+        FULL
+    } else {
+        0
+    }
+}
+
+/// The frame of a snapped window, title bar included. `top` and `usable` are where the space
+/// between the bars begins and ends.
+fn snapped_frame(snap: u32, split: Split, top: u32, width: u32, usable: u32) -> Area {
+    if snap == FULL { return tile(0, 1, top, width, usable) }
+    let across = (width.to_u64() * split.x.to_u64() / 10000).to_u32()
+    let down = top + (less(usable, top).to_u64() * split.y.to_u64() / 10000).to_u32()
+    // A whole gap at the edge of the screen, half of one towards a neighbour.
+    let left = if has(snap, RIGHT) { across + GAP / 2 } else { GAP }
+    let right = if has(snap, LEFT) { less(across, GAP / 2) } else { less(width, GAP) }
+    let high = if has(snap, BOTTOM) { down + GAP / 2 } else { top + GAP }
+    let low = if has(snap, TOP) { less(down, GAP / 2) } else { less(usable, GAP) }
+    Area { x: left, y: high, width: less(right, left), height: less(low, high) }
+}
+
+/// The sides of a snapped window that face the middle of the screen: those can be dragged.
+fn inner_edges(snap: u32) -> u32 {
+    let edges: u32 = 0
+    if has(snap, LEFT) { edges += RIGHT }
+    if has(snap, RIGHT) { edges += LEFT }
+    if has(snap, TOP) { edges += BOTTOM }
+    if has(snap, BOTTOM) { edges += TOP }
+    edges
+}
+
+/// A window with its title bar, as it is on screen.
+fn outer_frame(sf: Surface) -> Area {
+    let (width, height) = view_size(sf)
+    let title: u32 = if sf.decorated { TITLE } else { 0 }
+    Area { x: sf.x, y: less(sf.y, title), width: width, height: height + title }
+}
+
+/// The inner edges of a snapped window that the point would drag.
+fn snapped_edges(sf: Surface, x: u32, y: u32) -> u32 {
+    let frame = outer_frame(sf)
+    let right = frame.x + frame.width
+    let bottom = frame.y + frame.height
+    if x + HOLD < frame.x || x >= right + HOLD || y + HOLD < frame.y || y >= bottom + HOLD { return 0 }
+    // Under our own title bar the grip starts a little inside; other apps keep their edges.
+    let inset: u32 = if sf.decorated { 3 } else { 0 }
+    let edges = inner_edges(sf.snap)
+    let found: u32 = 0
+    if has(edges, LEFT) && x < frame.x + inset { found += LEFT }
+    if has(edges, RIGHT) && x + inset >= right { found += RIGHT }
+    if has(edges, TOP) && y < frame.y + inset { found += TOP }
+    if has(edges, BOTTOM) && y + inset >= bottom { found += BOTTOM }
+    found
+}
+
+/// A divider after dragging it `by` pixels of a side `length` long.
+fn moved_divider(from: u32, by: i32, length: u32) -> u32 {
+    let at = from.to_i32() + by * 10000 / std.num.max(length, 1).to_i32()
+    bounded(at, LEAST, 10000 - LEAST)
+}
+
+/// The dividers a window snapping now would use: the shared ones while another window is
+/// snapped, halves otherwise.
+fn split_for(clients: Vec<Client>, seat: Seat, window: Target) -> Split {
+    for c in clients {
+        for sf in c.surfaces {
+            let itself = c.id == window.client && sf.id == window.surface
+            if !itself && sf.toplevel != 0 && sf.mapped && !sf.minimized && !sf.maximized && sf.snap != 0 { return seat.split }
+        }
+    }
+    Split {}
+}
+
+/// Snaps the window to those sides, maximizes it with `FULL`, or sets it free with 0.
+fn snap_to(mut clients: Vec<Client>, mut seat: Seat, window: Target, snap: u32) {
+    if snap != 0 && snap != FULL { seat.split = split_for(clients, seat, window) }
+    for c in mut clients {
+        if c.id != window.client { continue }
+        for sf in mut c.surfaces {
+            if sf.id != window.surface || sf.toplevel == 0 { continue }
+            sf.maximized = snap == FULL
+            sf.snap = if snap == FULL { 0 } else { snap }
+            sf.keep_right = 0
+            sf.keep_bottom = 0
+            sf.touched = true
+        }
+    }
+    seat.dirty = true
+}
+
+/// Super with an arrow, on the focused window. Left and right take a half; up and down go
+/// from there to a quarter, maximized or minimized.
+fn snap_key(mut clients: Vec<Client>, mut seat: Seat, key: u32) {
+    if seat.tiling { return }
+    let window = seat.window
+    let snap: u32 = 0
+    let found = false
+    for c in clients {
+        if c.id != window.client { continue }
+        for sf in c.surfaces {
+            if sf.id != window.surface || sf.toplevel == 0 { continue }
+            found = true
+            snap = if sf.maximized { FULL } else { sf.snap }
+        }
+    }
+    if !found { return }
+    let hide = false
+    let next = snap
+    if key == KEY_LEFT || key == KEY_RIGHT {
+        let side = if key == KEY_LEFT { LEFT } else { RIGHT }
+        let other = if key == KEY_LEFT { RIGHT } else { LEFT }
+        if snap == FULL || snap == 0 {
+            next = side
+        } else if has(snap, other) {
+            next = 0
+        }
+    } else if key == KEY_UP {
+        if snap == 0 || (snap != FULL && has(snap, TOP)) {
+            next = FULL
+        } else if snap != FULL {
+            next = if has(snap, BOTTOM) { snap - BOTTOM } else { snap + TOP }
+        }
+    } else if snap == FULL {
+        next = 0
+    } else if snap == 0 || has(snap, BOTTOM) {
+        hide = true
+    } else {
+        next = if has(snap, TOP) { snap - TOP } else { snap + BOTTOM }
+    }
+    if hide {
+        for c in mut clients {
+            if c.id != window.client { continue }
+            for sf in mut c.surfaces {
+                if sf.id == window.surface { sf.minimized = true }
+            }
+        }
+        seat.dirty = true
+    } else if next != snap {
+        snap_to(mut clients, mut seat, window, next)
+    }
+}
+
+/// A number on its way from `a` to `b`, `at` out of 256.
+fn part_way(a: u32, b: u32, at: u32) -> u32 {
+    ((a.to_u64() * (256 - at).to_u64() + b.to_u64() * at.to_u64()) / 256).to_u32()
+}
+
+/// `from` on its way to `to`, `at` out of 256.
+fn between(from: Area, to: Area, at: u32) -> Area {
+    Area { x: part_way(from.x, to.x, at), y: part_way(from.y, to.y, at), width: part_way(from.width, to.width, at), height: part_way(from.height, to.height, at) }
+}
+
+/// Moves the outline towards where the dragged window would land. True while it moves.
+fn animate_preview(mut preview: Preview, clients: Vec<Client>, seat: Seat, now: u64) -> bool {
+    if seat.hint == 0 {
+        preview = Preview {}
+        return false
+    }
+    if seat.hint != preview.hint {
+        let from = preview.area
+        if preview.hint == 0 {
+            for c in clients {
+                if c.id != seat.drag.target.client { continue }
+                for sf in c.surfaces {
+                    if sf.id == seat.drag.target.surface { from = outer_frame(sf) }
+                }
+            }
+        }
+        let top = reserved_height(clients, false)
+        let usable = less(seat.height, reserved_height(clients, true))
+        let to = snapped_frame(seat.hint, split_for(clients, seat, seat.drag.target), top, seat.width, usable)
+        preview = Preview { hint: seat.hint, from: from, to: to, area: from, since: now }
+    }
+    if preview.since == 0 { return false }
+    let at = eased(now - preview.since)
+    preview.area = between(preview.from, preview.to, at)
+    if at == 256 { preview.since = 0 }
+    // One more round draws the last step.
+    true
+}
+
+/// A tinted rectangle with a red line around it.
+fn paint_preview(area: Area, screen: Screen) needs { Sys, std.Unsafe } {
+    let tint = Screen { pixels: screen.pixels, width: screen.width, height: screen.height, clip: screen.clip, alpha: TINT }
+    fill(tint, area, FOCUSED)
+    fill(screen, Area { x: area.x, y: area.y, width: area.width, height: 2 }, FOCUSED)
+    fill(screen, Area { x: area.x, y: area.y + less(area.height, 2), width: area.width, height: 2 }, FOCUSED)
+    fill(screen, Area { x: area.x, y: area.y, width: 2, height: area.height }, FOCUSED)
+    fill(screen, Area { x: area.x + less(area.width, 2), y: area.y, width: 2, height: area.height }, FOCUSED)
+}
+
+/// Two windows of one app on a 1000 by 600 screen with a bar of 30 on top, placed and
+/// drawn at the size they were given.
+fn two_windows() -> (Vec<Client>, Seat) {
+    let c = Client { id: 7, fd: -1, out: std.bytes.Bytes.new() }
+    c.surfaces.push(Surface { id: 9, role: 3, anchor: TOP, exclusive: 30, mapped: true, frames: [], pixels: [] })
+    c.surfaces.push(Surface { id: 1, toplevel: 10, decorated: true, mapped: true, order: 1, stack: 1, float_x: 100, float_y: 100, float_width: 300, float_height: 200, frames: [], pixels: [] })
+    c.surfaces.push(Surface { id: 2, toplevel: 11, decorated: true, mapped: true, order: 2, stack: 2, float_x: 500, float_y: 150, float_width: 300, float_height: 200, frames: [], pixels: [] })
+    let clients: Vec<Client> = []
+    clients.push(move c)
+    let seat = Seat { width: 1000, height: 600 }
+    place_all(mut clients, seat)
+    (clients, seat)
+}
+
+/// Places the windows and has their apps draw at once.
+fn place_all(mut clients: Vec<Client>, seat: Seat) {
+    let next: u32 = 3
+    arrange(mut clients, seat.window, [], seat.width, seat.height, false, seat.split, mut next)
+    for c in mut clients {
+        for sf in mut c.surfaces {
+            if sf.toplevel == 0 { continue }
+            sf.width = sf.sent_width
+            sf.height = sf.sent_height
+            sf.waiting = false
+        }
+    }
+}
+
+fn frame_of(clients: Vec<Client>, surface: u32) -> Area {
+    let found = Area { x: 0, y: 0, width: 0, height: 0 }
+    for c in clients {
+        for sf in c.surfaces {
+            if sf.id == surface { found = outer_frame(sf) }
+        }
+    }
+    found
+}
+
+fn drag_pointer(mut clients: Vec<Client>, mut seat: Seat, from: (u32, u32), to: (u32, u32)) {
+    seat.x = from.0 * 256
+    seat.y = from.1 * 256
+    button(mut clients, mut seat, 0x110, 1)
+    seat.x = to.0 * 256
+    seat.y = to.1 * 256
+    pointer_moved(mut clients, mut seat)
+    button(mut clients, mut seat, 0x110, 0)
+    place_all(mut clients, seat)
+}
+
+test "the edges and corners of the screen" {
+    assert zone_at(500, 300, 1000, 600) == 0
+    assert zone_at(0, 300, 1000, 600) == LEFT && zone_at(999, 300, 1000, 600) == RIGHT
+    assert zone_at(2, 20, 1000, 600) == LEFT + TOP && zone_at(995, 590, 1000, 600) == RIGHT + BOTTOM
+    assert zone_at(500, 0, 1000, 600) == FULL && zone_at(20, 0, 1000, 600) == LEFT + TOP
+    assert zone_at(500, 599, 1000, 600) == 0 && zone_at(990, 599, 1000, 600) == RIGHT + BOTTOM
+}
+
+test "dragging a title bar to an edge snaps, and away again gives back the size" {
+    let (clients, seat) = two_windows()
+    drag_pointer(mut clients, mut seat, (200, 85), (0, 300))
+    let left = frame_of(clients, 1)
+    assert left.x == GAP && left.y == 30 + GAP && left.width == 500 - GAP - GAP / 2 && left.height == 570 - GAP * 2
+    // The right half, and the bottom right quarter.
+    drag_pointer(mut clients, mut seat, (600, 135), (999, 300))
+    let right = frame_of(clients, 2)
+    assert right.x == 500 + GAP / 2 && right.width == left.width
+    drag_pointer(mut clients, mut seat, (600, right.y + 10), (999, 599))
+    let corner = frame_of(clients, 2)
+    assert corner.y == 30 + 285 + GAP / 2 && corner.height == 285 - GAP - GAP / 2
+
+    drag_pointer(mut clients, mut seat, (200, left.y + 10), (400, 200))
+    let free = frame_of(clients, 1)
+    assert free.width == 300 && free.height == 200 + TITLE
+}
+
+test "resizing a snapped window resizes its neighbour" {
+    let (clients, seat) = two_windows()
+    snap_to(mut clients, mut seat, Target { client: 7, surface: 1 }, LEFT)
+    snap_to(mut clients, mut seat, Target { client: 7, surface: 2 }, RIGHT)
+    place_all(mut clients, seat)
+    // The gap between them holds both inner edges; the outer ones do not move.
+    assert window_at(clients, 499, 300).1 > GRIP
+    assert window_at(clients, GAP, 300).1 == 0
+    drag_pointer(mut clients, mut seat, (503, 300), (603, 300))
+    let left = frame_of(clients, 1)
+    let right = frame_of(clients, 2)
+    assert left.x + left.width == 600 - GAP / 2 && right.x == 600 + GAP / 2
+    assert right.x + right.width == 1000 - GAP
+    // Never narrower than a fifth.
+    drag_pointer(mut clients, mut seat, (603, 300), (5, 300))
+    assert frame_of(clients, 1).width == 200 - GAP - GAP / 2
+}
+
+test "super and the arrows move a window around the screen" {
+    let (clients, seat) = two_windows()
+    seat.window = Target { client: 7, surface: 1 }
+    snap_key(mut clients, mut seat, KEY_LEFT)
+    assert state_of(clients, 1).0 == LEFT
+    snap_key(mut clients, mut seat, KEY_UP)
+    assert state_of(clients, 1).0 == LEFT + TOP
+    snap_key(mut clients, mut seat, KEY_UP)
+    assert state_of(clients, 1).1
+    snap_key(mut clients, mut seat, KEY_DOWN)
+    assert state_of(clients, 1).0 == 0 && !state_of(clients, 1).1
+    snap_key(mut clients, mut seat, KEY_RIGHT)
+    snap_key(mut clients, mut seat, KEY_DOWN)
+    assert state_of(clients, 1).0 == RIGHT + BOTTOM
+    snap_key(mut clients, mut seat, KEY_LEFT)
+    assert state_of(clients, 1).0 == 0
+    snap_key(mut clients, mut seat, KEY_DOWN)
+    assert state_of(clients, 1).2
+}
+
+/// How a window is snapped, and whether it is maximized or minimized.
+fn state_of(clients: Vec<Client>, surface: u32) -> (u32, bool, bool) {
+    for c in clients {
+        for sf in c.surfaces {
+            if sf.id == surface { return (sf.snap, sf.maximized, sf.minimized) }
+        }
+    }
+    (0, false, false)
+}

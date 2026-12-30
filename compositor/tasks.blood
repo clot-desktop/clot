@@ -26,8 +26,11 @@ fn own_window_request(mut c: Client, object: u32, opcode: u32, a: [u32]) {
         order = sf.order
         // An app may ask before its window is shown: the state is kept on the window.
         if opcode == 9 || opcode == 10 {
-            if sf.maximized != (opcode == 9) {
+            // Asking to leave the maximized state also frees a snapped window, which the
+            // app was told is maximized.
+            if sf.maximized != (opcode == 9) || (opcode == 10 && sf.snap != 0) {
                 sf.maximized = opcode == 9
+                sf.snap = 0
                 sf.touched = true
             }
         }

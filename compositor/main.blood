@@ -157,6 +157,7 @@ struct Desktop {
     clock: u64 = 0
     last_frames: u64 = 0
     gpu: Gpu = Gpu {}
+    preview: Preview = Preview {}
 }
 
 /// Acts on what clients and the user did: actions, focus and sizes. True if the picture
@@ -170,7 +171,7 @@ fn update(mut d: Desktop, width: u32, height: u32, s: Scratch) -> bool needs { S
     if d.seat.window != d.shown_focus { raise(mut d.clients, d.seat.window, mut d.top) }
     d.shown_focus = d.seat.window
     // Sizes and focus go to the windows even while nothing can be drawn.
-    arrange(mut d.clients, d.seat.window, d.placements, width, height, d.seat.tiling, mut d.next_order)
+    arrange(mut d.clients, d.seat.window, d.placements, width, height, d.seat.tiling, d.seat.split, mut d.next_order)
     changed
 }
 
@@ -296,7 +297,9 @@ fn serve(host_path: str, path: str, screenshot: str, click: str, debug: bool) ne
         save_placements(mut d)
         run_asked(mut d, path)
         if d.seat.leaving { break }
-        let moving = animate_all(mut d.clients, now_ms(mut d))
+        let now = now_ms(mut d)
+        let moving = animate_all(mut d.clients, now)
+        if animate_preview(mut d.preview, d.clients, d.seat, now) { moving = true }
         if moving { changed = true }
         if changed && free_buffer(host) is .Some(i) {
             let screen = Screen { pixels: canvas, width: host.width, height: host.height }

@@ -69,6 +69,8 @@ So C never calls Blood here. Blood owns the main loop and asks C for the next ev
 
 ### Types
 
+- There are no anonymous functions: `let f = fn(x: u32) -> u32 { x }` does not parse. Write a
+  named one.
 - An untyped range such as `for i in 1..7` makes `i` a `u64`, and calling `i.to_u64()` on it
   is an error, not a no-op.
 - A `Vec<u8>` can be passed to C as a `mut [u8]` buffer directly:
@@ -199,6 +201,13 @@ which produces an `EVENT_TICK`.
   pointer: the compositor resizes them from a band around the window instead.
 - `WM_CLICK` takes several gestures separated by commas, a second apart. To wait, click on
   empty desktop.
+
+## Snapping
+
+- `compositor/snap.blood`: a snapped window keeps its free size in the float fields, like a
+  maximized one, and all of them share one `Split`, which is how the neighbour follows.
+- In scripted tests the first gesture can run before the apps have a window: start with a few
+  clicks on empty desktop.
 
 ## Input
 

@@ -132,6 +132,8 @@ and paste between its own apps and the task bar work.
 | Move a window | drag its title bar, or <kbd>Alt</kbd> + left drag |
 | Resize it | drag an edge or corner, or <kbd>Alt</kbd> + right drag |
 | Minimize, maximize, close | the title bar buttons; dragging a maximized window restores it |
+| Half or a quarter of the screen | drag to a side or a corner (the top maximizes), or <kbd>Super</kbd> + arrows |
+| Resize snapped windows | drag the edge between them: the neighbour follows. Drag one away to free it |
 | Launcher, terminal, power menu | <kbd>Super</kbd> + <kbd>Space</kbd>, <kbd>Enter</kbd>, <kbd>Esc</kbd>; asking again closes a menu |
 | Close a window, leave | <kbd>Super</kbd> + <kbd>Q</kbd>, <kbd>Super</kbd> + <kbd>Shift</kbd> + <kbd>E</kbd> |
 | Next window | <kbd>Alt</kbd> + <kbd>J</kbd> |
