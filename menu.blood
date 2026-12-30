@@ -1,0 +1,88 @@
+/// The launcher and the power menu: only one is open, and asking for it again closes it.
+namespace clot
+
+extern service Os {
+    fn getpid() -> i32 = "getpid"
+    fn kill(pid: i32, signal: i32) -> i32 = "kill"
+}
+
+const SIGTERM: i32 = 15
+
+/// Whether `command_line`, as `/proc` gives it, is Clot showing the menu `mode`.
+fn is_menu(command_line: [u8], mode: str) -> bool {
+    let words: Vec<u8> = []
+    for b in command_line { words.push(if b == 0 { 32u8 } else { b }) }
+    let text = std.bytes.Bytes.new()
+    for b in words { text.push_byte(b) }
+    let line = text.to_str() catch { std.Malformed { .. } => "" }
+    line.contains("clot") && line.trim().ends_with(" $mode")
+}
+
+/// The open menu's process and which one it is, from the note it left.
+fn read_note(text: str) -> Option<(i32, str)> {
+    let parts = text.trim().split(" ")
+    if parts.len() != 2 { return .None }
+    try {
+        .Some((std.num.parse_u64(parts[0])?.to_u32().to_i32(), parts[1].clone()))
+    } catch {
+        _ => .None
+    }
+}
+
+/// Closes the menu that is open, if any. True when it was the one asked for, and there is
+/// nothing more to do; otherwise this process takes its place.
+fn toggle_menu(mode: str) -> bool needs { Os, std.sys.Fs, std.sys.Env } {
+    let dir = std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/tmp"
+    let note = std.path.join(dir, "clot-menu")
+    let open = ""
+    try {
+        open = std.sys.Fs.read_text(note)?
+    } catch {
+        _ => {}
+    }
+    if read_note(open) is .Some(menu) {
+        // The number may belong to something else by now.
+        let running = false
+        try {
+            running = is_menu(std.sys.Fs.read("/proc/${menu.0}/cmdline")?.view_of(), menu.1)
+        } catch {
+            _ => {}
+        }
+        if running {
+            let _ = Os.kill(menu.0, SIGTERM)
+            if menu.1 == mode {
+                write_note(note, "")
+                return true
+            }
+        }
+    }
+    write_note(note, "${Os.getpid()} $mode")
+    false
+}
+
+/// Failing to leave the note only means the menu will not close by asking again.
+fn write_note(path: str, text: str) needs { std.sys.Fs } {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(text)
+    try {
+        std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move bytes))?
+    } catch {
+        _ => {}
+    }
+}
+
+test "knows its own menus by their command line" {
+    let line = std.bytes.Bytes.new()
+    line.push_str("/usr/local/bin/clot")
+    line.push_byte(0)
+    line.push_str("power")
+    line.push_byte(0)
+    assert is_menu(line.view_of(), "power")
+    assert !is_menu(line.view_of(), "launcher")
+    let .Some(menu) = read_note("123 launcher\n") else {
+        assert false
+        return
+    }
+    assert menu.0 == 123 && menu.1 == "launcher"
+    assert read_note("").is_none()
+}

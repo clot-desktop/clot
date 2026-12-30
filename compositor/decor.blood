@@ -12,8 +12,8 @@ const BAR: u32 = 1
 const MAXIMIZE: u32 = 2
 const CLOSE: u32 = 3
 const HIDE: u32 = 4
-/// The corner that resizes.
-const GRIP: u32 = 5
+/// An edge that resizes: `GRIP` plus its sides (1 top, 2 bottom, 4 left, 8 right).
+const GRIP: u32 = 16
 
 /// The seven rows of a 5x7 letter, the leftmost dot in bit 16.
 fn glyph(c: u32) -> [u32; 7] {
@@ -109,9 +109,9 @@ fn draw_text(screen: Screen, x: u32, y: u32, limit: u32, text: str, color: u32) 
 }
 
 /// The title bar sits on top of the window's own area.
-fn draw_title(sf: Surface, focused: bool, screen: Screen) needs { std.Unsafe } {
+fn draw_title(sf: Surface, width: u32, focused: bool, screen: Screen) needs { std.Unsafe } {
     let top = less(sf.y, TITLE)
-    fill(screen, Area { x: sf.x, y: top, width: sf.sent_width, height: TITLE }, BAR_COLOR)
+    fill(screen, Area { x: sf.x, y: top, width: width, height: TITLE }, BAR_COLOR)
     let color = if focused { TEXT } else { DIM_TEXT }
     // The mark: a lit blood cell.
     let mark: [u32; 7] = [14, 27, 23, 31, 31, 31, 14]
@@ -124,7 +124,7 @@ fn draw_title(sf: Surface, focused: bool, screen: Screen) needs { std.Unsafe } {
             mask /= 2
         }
     }
-    let buttons = less(sf.x + sf.sent_width, BUTTON_WIDTH * 2)
+    let buttons = less(sf.x + width, BUTTON_WIDTH * 2)
     let hide = less(buttons, BUTTON_WIDTH)
     draw_text(screen, sf.x + 26, top + 6, less(hide, 6), sf.title, color)
     // Minimize: a low line.
@@ -144,8 +144,9 @@ fn draw_title(sf: Surface, focused: bool, screen: Screen) needs { std.Unsafe } {
 /// Which part of `sf`'s title bar is at the point, 0 for none.
 fn title_part(sf: Surface, x: u32, y: u32) -> u32 {
     if !sf.decorated || sf.hidden || sf.minimized || !sf.mapped { return 0 }
-    if x < sf.x || x >= sf.x + sf.sent_width || y >= sf.y || y + TITLE < sf.y { return 0 }
-    let right = sf.x + sf.sent_width
+    let (width, _) = view_size(sf)
+    if x < sf.x || x >= sf.x + width || y >= sf.y || y + TITLE < sf.y { return 0 }
+    let right = sf.x + width
     if x >= less(right, BUTTON_WIDTH) {
         CLOSE
     } else if x >= less(right, BUTTON_WIDTH * 2) {

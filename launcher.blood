@@ -229,7 +229,8 @@ fn run_launcher(config: Config) -> u8 needs { Bar, std.sys.Fs, std.sys.Env } {
 fn power_entries() -> Vec<App> {
     [
         App { name: "suspend", exec: "systemctl suspend" }
-        App { name: "log out", exec: "labwc --exit", confirm: true }
+        // Our own window manager is stopped by killing it; labwc has a command.
+        App { name: "log out", exec: "if [ -n \"$$CLOT_WM_PID\" ]; then kill \"$$CLOT_WM_PID\"; else labwc --exit; fi", confirm: true }
         App { name: "restart", exec: "systemctl reboot", confirm: true }
         App { name: "shut down", exec: "systemctl poweroff", confirm: true }
     ]

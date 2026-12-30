@@ -1,0 +1,6 @@
+[Desktop Entry]
+Name=Clot (own window manager, experimental)
+Comment=Clot on its own compositor, written in Blood
+Exec=/usr/local/bin/clot-wm-session
+Type=Application
+DesktopNames=clot

@@ -40,6 +40,7 @@ main() {
     say "Building"
     cd "$SRC"
     blood build clot.main -o clot
+    (cd compositor && blood build wm.main -o wm)
 
     say "Installing the session"
     sudo ./install.sh </dev/tty

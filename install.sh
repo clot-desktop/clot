@@ -4,6 +4,7 @@ set -eu
 cd "$(dirname "$0")"
 if [ "${1:-}" = remove ]; then
     rm -f /usr/local/bin/clot /usr/share/wayland-sessions/clot.desktop
+    rm -f /usr/local/bin/clot-wm /usr/local/bin/clot-wm-session /usr/share/wayland-sessions/clot-wm.desktop
     rm -rf /usr/local/share/clot
     echo "Clot removed (labwc stays installed)."
     exit 0
@@ -19,4 +20,10 @@ for f in autostart environment rc.xml themerc-override; do
     install -Dm644 "session/$f" "/usr/local/share/clot/labwc/$f"
 done
 install -Dm644 session/clot.desktop /usr/share/wayland-sessions/clot.desktop
+# The session on our own compositor, if it was built.
+if [ -x compositor/wm ]; then
+    install -Dm755 compositor/wm /usr/local/bin/clot-wm
+    install -Dm755 compositor/start.sh /usr/local/bin/clot-wm-session
+    install -Dm644 session/clot-wm.desktop /usr/share/wayland-sessions/clot-wm.desktop
+fi
 echo "Done: log out and pick Clot on the login screen."

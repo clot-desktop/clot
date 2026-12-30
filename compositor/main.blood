@@ -60,15 +60,79 @@ fn apply_actions(mut clients: Vec<Client>, mut seat: Seat) {
     }
 }
 
-/// `WM_CLICK="x y"` clicks there two seconds after starting, to test without a mouse.
-fn scripted_click(text: str) -> Option<(u32, u32)> {
-    let parts = text.split(" ")
-    if parts.len() != 2 { return .None }
+/// Runs the part of the desktop a shortcut asked for, on our screen.
+fn run_asked(mut d: Desktop, socket: str) needs { std.sys.Process, std.sys.Env } {
+    if d.seat.launch.is_empty() { return }
+    let part = d.seat.launch.clone()
+    d.seat.launch = ""
+    let clot = std.sys.Env.var("CLOT_BIN") ?? "clot"
+    let cmd = std.sys.command("sh")
+    std.sys.arg(mut cmd, "-c")
+    // The shell's parent is this compositor, which is what logging out stops.
+    std.sys.arg(mut cmd, "WAYLAND_DISPLAY='$socket' CLOT_WM_PID=$$PPID setsid -f '$clot' $part >/dev/null 2>&1")
+    std.sys.timeout(mut cmd, 1000000000)
     try {
-        .Some((std.num.parse_u64(parts[0])?.to_u32(), std.num.parse_u64(parts[1])?.to_u32()))
+        let _ = std.sys.Process.run(cmd)?
     } catch {
-        _ => .None
+        _ => {}
     }
+}
+
+/// `WM_CLICK="x y"` clicks there two seconds after starting, to test without a mouse;
+/// `"x y x2 y2"` drags from the first point to the second, `"x y n"` turns the wheel `n`
+/// there and `"key"` presses Super with that evdev key. `gesture` picks one of several,
+/// separated by commas; empty past the last.
+fn scripted_click(all: str, gesture: u64) -> Vec<u32> {
+    let gestures = all.split(",")
+    let text = if gesture < gestures.len() { gestures[gesture] } else { "" }
+    let parts = text.split(" ")
+    let numbers: Vec<u32> = []
+    if parts.len() > 4 { return numbers }
+    for i in 0..parts.len() {
+        try {
+            numbers.push(std.num.parse_u64(parts[i])?.to_u32())
+        } catch {
+            _ => return []
+        }
+    }
+    numbers
+}
+
+/// Moves of a scripted drag, one for each turn of the loop so that each gets drawn.
+const DRAG_STEPS: u32 = 20
+
+/// Plays one part of the script. True while there is more to do.
+fn play(mut d: Desktop, script: Vec<u32>, step: u32) -> bool {
+    if script.len() == 1 {
+        d.seat.depressed = 64
+        let _ = shortcut(mut d.clients, mut d.seat, script[0])
+        d.seat.depressed = 0
+        return false
+    }
+    if script.len() == 3 {
+        d.seat.x = script[0] * 256
+        d.seat.y = script[1] * 256
+        pointer_moved(mut d.clients, mut d.seat)
+        for c in mut d.clients {
+            if c.id == d.seat.pointer.client && c.pointer != 0 { message(mut c.out, c.pointer, 4, [d.seat.time, 0, script[2] * 256]) }
+        }
+        return false
+    }
+    let at = if step > DRAG_STEPS { DRAG_STEPS } else { step }
+    let x: i32 = script[0].to_i32()
+    let y: i32 = script[1].to_i32()
+    let to_x = if script.len() == 4 { script[2].to_i32() } else { x }
+    let to_y = if script.len() == 4 { script[3].to_i32() } else { y }
+    d.seat.x = ((x + (to_x - x) * at.to_i32() / DRAG_STEPS.to_i32()) * 256).to_u32()
+    d.seat.y = ((y + (to_y - y) * at.to_i32() / DRAG_STEPS.to_i32()) * 256).to_u32()
+    pointer_moved(mut d.clients, mut d.seat)
+    // BTN_LEFT.
+    if step == 0 { button(mut d.clients, mut d.seat, 0x110, 1) }
+    if script.len() == 2 || step > DRAG_STEPS {
+        button(mut d.clients, mut d.seat, 0x110, 0)
+        return false
+    }
+    true
 }
 
 /// The apps connected to us and everything we remember between two frames about them.
@@ -81,9 +145,15 @@ struct Desktop {
     offered: Selection = Selection { client: 0, source: 0 }
     offered_to: u32 = 0
     shown_focus: Target = Target { client: 0, surface: 0 }
-    shown_maximized: Target = Target { client: 0, surface: 0 }
+    /// Where the user left each app's window.
+    placements: Vec<Placement> = []
+    /// What the last frame showed.
+    scene: Vec<Item> = []
     /// The highest level in the window stack.
     top: u32 = 0
+    /// Room for the time, and when frame callbacks last went out.
+    clock: u64 = 0
+    last_frames: u64 = 0
 }
 
 /// Acts on what clients and the user did: actions, focus and sizes. True if the picture
@@ -92,18 +162,39 @@ fn update(mut d: Desktop, width: u32, height: u32, s: Scratch) -> bool needs { S
     apply_actions(mut d.clients, mut d.seat)
     deliver_pastes(mut d.clients, d.seat.selection, s)
     keep_window_focus(d.clients, mut d.seat, mut d.newest_window)
-    let changed = d.seat.dirty || d.seat.window != d.shown_focus || d.seat.maximized != d.shown_maximized
+    let changed = d.seat.dirty || d.seat.window != d.shown_focus
     d.seat.dirty = false
     if d.seat.window != d.shown_focus { raise(mut d.clients, d.seat.window, mut d.top) }
     d.shown_focus = d.seat.window
-    d.shown_maximized = d.seat.maximized
     // Sizes and focus go to the windows even while nothing can be drawn.
-    arrange(mut d.clients, d.seat.window, d.seat.maximized, width, height, d.seat.tiling, mut d.next_order)
+    arrange(mut d.clients, d.seat.window, d.placements, width, height, d.seat.tiling, mut d.next_order)
     changed
+}
+
+/// Milliseconds between two rounds of frame callbacks: 60 a second.
+const FRAME_MS: u64 = 16
+
+/// Some app is waiting to be told to draw.
+fn frames_waiting(d: Desktop) -> bool {
+    for c in d.clients {
+        for sf in c.surfaces {
+            if !sf.frames.is_empty() { return true }
+        }
+    }
+    false
 }
 
 /// Sends the clients everything queued for them.
 fn deliver(mut d: Desktop) needs { Sys, std.Unsafe } {
+    if d.clock == 0 { d.clock = Sys.malloc(16) }
+    // CLOCK_MONOTONIC: seconds, then nanoseconds.
+    let _ = Sys.clock(1, d.clock)
+    let time = std.ffi.MutPtr.from_raw<u64>(d.clock)
+    let now = time.read_at(0) * 1000 + time.read_at(1) / 1000000
+    if now >= d.last_frames + FRAME_MS {
+        d.last_frames = now
+        for c in mut d.clients { send_frames(mut c, (now % 0x100000000).to_u32()) }
+    }
     sync_tasks(mut d.clients, d.seat.window)
     // Before the keyboard arrives, so the app already knows what it can paste.
     let to = wants_keyboard(d.clients, d.seat.window).client
@@ -158,7 +249,7 @@ fn reap(mut d: Desktop) -> bool needs { Sys } {
     gone
 }
 
-fn serve(host_path: str, path: str, screenshot: str, click: str, debug: bool) needs { Sys, std.Unsafe, std.os.Libc, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.os.Errno } {
+fn serve(host_path: str, path: str, screenshot: str, click: str, debug: bool) needs { Sys, std.Unsafe, std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process  } fails { std.sys.IoError, std.os.Errno } {
     let desktop = std.os.unix_connect(host_path)?
     defer std.os.close_quiet(move desktop)
     let host = Host { fd: desktop.borrow().raw_fd(), out: std.bytes.Bytes.new(), width: START_WIDTH, height: START_HEIGHT }
@@ -175,10 +266,17 @@ fn serve(host_path: str, path: str, screenshot: str, click: str, debug: bool) ne
 
     let set = Sys.malloc((MAX_CLIENTS + 2) * 8)
     let from_client = scratch()
-    let d = Desktop { seat: Seat { width: START_WIDTH, height: START_HEIGHT } }
+    let d = Desktop { seat: Seat { width: START_WIDTH, height: START_HEIGHT }, placements: load_placements() }
     let changed = true
     let frames: u64 = 0
-    let pending = scripted_click(click)
+    // The last frame, kept so that only what changes is drawn again. Room for the biggest
+    // screen; pages that are never touched cost nothing.
+    let canvas = Sys.malloc(3840 * 2160 * 4)
+    let check = if debug { Sys.malloc(3840 * 2160 * 4) } else { 0 }
+    let drawn: (u32, u32) = (0, 0)
+    let gesture: u64 = 0
+    let script = scripted_click(click, gesture)
+    let step: u32 = 0
     let started = Sys.time(0)
     loop {
         if host.wanted_width != 0 && (host.wanted_width != host.width || host.wanted_height != host.height) {
@@ -188,14 +286,25 @@ fn serve(host_path: str, path: str, screenshot: str, click: str, debug: bool) ne
             changed = true
         }
         if update(mut d, host.width, host.height, from_client) { changed = true }
+        save_placements(mut d)
+        run_asked(mut d, path)
+        if d.seat.leaving { break }
         if changed && free_buffer(host) is .Some(i) {
-            let screen = Screen { pixels: buffer_pixels(host, i), width: host.width, height: host.height }
-            compose(d.clients, d.seat.window, screen)
-            present(mut host, i)
+            let screen = Screen { pixels: canvas, width: host.width, height: host.height }
+            let rects = redraw(mut d, screen, drawn.0 != host.width || drawn.1 != host.height)
+            drawn = (host.width, host.height)
             changed = false
-            frames += 1
-            if debug { std.sys.Stdio.eprintln("frame $frames in buffer $i") }
-            if !screenshot.is_empty() { save(screen, screenshot)? }
+            if !rects.is_empty() {
+                let _ = Sys.copy(buffer_pixels(host, i), canvas, host.width.to_u64() * host.height.to_u64() * 4)
+                present(mut host, i)
+                frames += 1
+                if debug {
+                    std.sys.Stdio.eprintln("frame $frames in buffer $i: ${rects.len()} parts, ${covered(rects)} pixels")
+                    let wrong = differences(d.clients, d.scene, screen, check)
+                    if wrong > 0 { std.sys.Stdio.eprintln("damage check: $wrong pixels differ from a full redraw") }
+                }
+                if !screenshot.is_empty() { save(screen, screenshot)? }
+            }
         }
         deliver(mut d)
         flush(mut host, desktop.borrow())?
@@ -203,7 +312,7 @@ fn serve(host_path: str, path: str, screenshot: str, click: str, debug: bool) ne
 
         let watched: Vec<i32> = [host.fd, listen_fd]
         for c in d.clients { watched.push(c.fd) }
-        let timeout: i32 = if pending.is_some() { 200 } else { -1 }
+        let timeout: i32 = if frames_waiting(d) { FRAME_MS.to_i32() } else if !script.is_empty() { 30 } else { -1 }
         let ready = wait(set, watched.view_of(), timeout)
 
         if ready[0] {
@@ -215,21 +324,37 @@ fn serve(host_path: str, path: str, screenshot: str, click: str, debug: bool) ne
             host.inputs.clear()
         }
         if serve_ready(mut d, listen_fd, watched.view_of(), ready, 1, from_client) { changed = true }
-        if pending is .Some(point) {
-            if Sys.time(0) >= started + 2 {
-                d.seat.x = point.0 * 256
-                d.seat.y = point.1 * 256
-                pointer_moved(mut d.clients, mut d.seat)
-                // BTN_LEFT, pressed and released.
-                button(mut d.clients, mut d.seat, 0x110, 1)
-                button(mut d.clients, mut d.seat, 0x110, 0)
-                pending = .None
+        // A second apart, so the app has answered one before the next.
+        if !script.is_empty() && Sys.time(0) >= started + 2 + gesture.to_i64() {
+            if play(mut d, script, step) {
+                step += 1
+            } else {
+                gesture += 1
+                script = scripted_click(click, gesture)
+                step = 0
             }
         }
         if reap(mut d) { changed = true }
         continue()
     }
     for c in mut d.clients { drop_client(mut c) }
+}
+
+fn covered(rects: Vec<Area>) -> u64 {
+    let total: u64 = 0
+    for r in rects { total += r.width.to_u64() * r.height.to_u64() }
+    total
+}
+
+/// Composes everything into `check` and counts where the partial redraws drifted from it.
+fn differences(clients: Vec<Client>, scene: Vec<Item>, screen: Screen, check: u64) -> u64 needs { std.Unsafe } {
+    let bounds = Area { x: 0, y: 0, width: screen.width, height: screen.height }
+    compose(clients, scene, Screen { pixels: check, width: screen.width, height: screen.height, clip: bounds })
+    let wrong: u64 = 0
+    for i in 0..(screen.width * screen.height).to_u64() {
+        if read_word(check, i) != read_word(screen.pixels, i) { wrong += 1 }
+    }
+    wrong
 }
 
 /// Saves the screen as a binary PPM, to check it without looking.

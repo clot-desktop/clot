@@ -38,6 +38,7 @@ struct State {
 }
 
 /// Values returned by `bar_next` (see bar.c). 0 means the surface was closed.
+const EVENT_CLOSED: u32 = 0
 const EVENT_DRAW: u32 = 1
 const EVENT_CLICK: u32 = 2
 const EVENT_KEY: u32 = 3
@@ -223,10 +224,18 @@ pub fn main() -> u8 {
             let args = std.os.args()
             let mode = if args.len() > 0 { args[0].clone() } else { "" }
             let config = load_config()
-            if mode == "launcher" {
-                run_launcher(config)
-            } else if mode == "power" {
-                run_power(config)
+            if mode == "launcher" || mode == "power" {
+                provide { std.Unsafe } {
+                    provide { Os } {
+                        if toggle_menu(mode) {
+                            0
+                        } else if mode == "launcher" {
+                            run_launcher(config)
+                        } else {
+                            run_power(config)
+                        }
+                    }
+                }
             } else if mode == "wallpaper" {
                 run_wallpaper()
             } else if mode == "notify" {

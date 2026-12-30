@@ -8,12 +8,39 @@ const RESTORE: u32 = 2
 const ACTIVATE: u32 = 3
 const SHUT: u32 = 4
 const SELECT: u32 = 5
+// What an app with its own title bar asks for.
+const MOVE: u32 = 6
+const RESIZE: u32 = 7
 
 @derive(Copy)
-struct Action { kind: u32, value: u32 }
+struct Action { kind: u32, value: u32, edges: u32 = 0 }
 
 /// A window as one client was last told about it.
 struct Task { handle: u32, order: u32, title: str, app_id: str, state: u32 }
+
+/// Requests an app makes about its own window (`xdg_toplevel`).
+fn own_window_request(mut c: Client, object: u32, opcode: u32, a: [u32]) {
+    let order: u32 = 0
+    for sf in mut c.surfaces {
+        if sf.toplevel != object { continue }
+        order = sf.order
+        // An app may ask before its window is shown: the state is kept on the window.
+        if opcode == 9 || opcode == 10 {
+            if sf.maximized != (opcode == 9) {
+                sf.maximized = opcode == 9
+                sf.touched = true
+            }
+        }
+    }
+    if opcode == 5 {
+        c.actions.push(Action { kind: MOVE, value: order })
+    } else if opcode == 6 {
+        // resize(seat, serial, edges)
+        c.actions.push(Action { kind: RESIZE, value: order, edges: a[2] })
+    } else if opcode == 13 {
+        c.actions.push(Action { kind: MINIMIZE, value: order })
+    }
+}
 
 /// Requests on a window's handle.
 fn task_request(mut c: Client, object: u32, opcode: u32) {
@@ -130,11 +157,38 @@ fn window_action(mut clients: Vec<Client>, mut seat: Seat, action: Action) {
             if action.kind == RESTORE || action.kind == ACTIVATE { sf.minimized = false }
         }
         if surface == 0 { continue }
+        let target = Target { client: c.id, surface: surface }
+        if action.kind == MOVE || action.kind == RESIZE {
+            // The press was on the app, which will not see it end: take the pointer away.
+            if c.pointer != 0 && seat.pointer == target {
+                seat.serial += 1
+                message(mut c.out, c.pointer, 1, [seat.serial, surface])
+                seat.pointer = Target { client: 0, surface: 0 }
+            }
+            seat.held = 0
+        }
         if action.kind == ACTIVATE {
             seat.window = Target { client: c.id, surface: surface }
-            // Another window can not stay maximized over the one asked for.
-            if seat.maximized != seat.window { seat.maximized = Target { client: 0, surface: 0 } }
         }
         if action.kind == SHUT { close_window(mut c, surface) }
     }
+    if action.kind == MOVE || action.kind == RESIZE {
+        for window in stacked(clients) {
+            if order_of(clients, window) == action.value {
+                seat.window = window
+                start_drag(clients, mut seat, window, if action.kind == MOVE { MOVING } else { RESIZING }, action.edges)
+            }
+        }
+    }
+}
+
+fn order_of(clients: Vec<Client>, window: Target) -> u32 {
+    let found: u32 = 0
+    for c in clients {
+        if c.id != window.client { continue }
+        for sf in c.surfaces {
+            if sf.id == window.surface { found = sf.order }
+        }
+    }
+    found
 }

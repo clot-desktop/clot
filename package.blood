@@ -2,7 +2,7 @@ Package {
     name: "clot"
     entry: "clot.main"
     ffi: Ffi {
-        symbols: ["bar_*"]
+        symbols: ["bar_*", "getpid", "kill"]
         linux: Link {
             c_sources: ["bar.c", "layer-shell.c", "xdg-shell.c", "toplevels.c", "notify.c"]
             c_flags: ["-I/usr/include/librsvg-2.0", "-I/usr/include/gdk-pixbuf-2.0", "-I/usr/include/glycin-2", "-I/usr/include/libxml2", "-I/usr/include/pango-1.0", "-I/usr/include/cairo", "-I/usr/include/pixman-1", "-I/usr/include/libmount", "-I/usr/include/blkid", "-I/usr/include/fribidi", "-I/usr/include/harfbuzz", "-I/usr/include/freetype2", "-I/usr/include/libpng16", "-DWITH_GZFILEOP", "-I/usr/include/glib-2.0", "-I/usr/lib/glib-2.0/include", "-I/usr/include/sysprof-6", "-pthread"]

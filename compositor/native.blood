@@ -11,6 +11,10 @@ const GET_ENCODER: u64 = 0xc01464a6
 const GET_CONNECTOR: u64 = 0xc05064a7
 const ADD_FB: u64 = 0xc01c64ae
 const DIRTY_FB: u64 = 0xc01864b1
+const PAGE_FLIP: u64 = 0xc01864b0
+/// Ask `PAGE_FLIP` to report when done, and the type of that report.
+const FLIP_EVENT: u32 = 1
+const FLIP_DONE: u32 = 2
 const CREATE_DUMB: u64 = 0xc02064b2
 const MAP_DUMB: u64 = 0xc01064b3
 const CURSOR_IMAGE: u32 = 1
@@ -169,6 +173,90 @@ fn draw_arrow(cursor: Picture) needs { std.Unsafe } {
     }
 }
 
+// Pointer shapes: the arrow, then the double arrows for resizing.
+const ARROW: u32 = 0
+const SIDEWAYS: u32 = 1
+const UPRIGHT: u32 = 2
+/// Top left to bottom right, and the other diagonal.
+const FALLING: u32 = 3
+const RISING: u32 = 4
+const SHAPES: u32 = 5
+/// The point of a double arrow is its middle.
+const MIDDLE: i32 = 12
+
+fn absolute(n: i32) -> i32 {
+    if n < 0 { -n } else { n }
+}
+
+/// Whether a pixel belongs to the double arrow of that shape.
+fn in_shape(shape: u32, x: i32, y: i32) -> bool {
+    if x < 2 || y < 2 || x > 22 || y > 22 { return false }
+    if shape == SIDEWAYS {
+        let off = absolute(y - MIDDLE)
+        (off <= 1 && x >= 4 && x <= 20) || (x <= 9 && off <= x - 3) || (x >= 15 && off <= 21 - x)
+    } else if shape == UPRIGHT {
+        in_shape(SIDEWAYS, y, x)
+    } else if shape == FALLING {
+        let shaft = absolute(x - y) <= 1 && x >= 6 && x <= 18
+        shaft || (x >= 4 && y >= 4 && x + y <= 18) || (x <= 20 && y <= 20 && x + y >= 30)
+    } else {
+        in_shape(FALLING, MIDDLE * 2 - x, y)
+    }
+}
+
+/// White with a black outline.
+fn draw_double_arrow(cursor: Picture, shape: u32) needs { std.Unsafe } {
+    let row_words = (cursor.pitch / 4).to_u64()
+    for y in 0..CURSOR_SIZE {
+        for x in 0..CURSOR_SIZE {
+            let px = x.to_i32()
+            let py = y.to_i32()
+            let color: u32 = if in_shape(shape, px, py) {
+                0xffffffff
+            } else if in_shape(shape, px - 1, py) || in_shape(shape, px + 1, py) || in_shape(shape, px, py - 1) || in_shape(shape, px, py + 1) {
+                0xff000000
+            } else {
+                0
+            }
+            put(cursor.pixels, y.to_u64() * row_words + x.to_u64(), color)
+        }
+    }
+}
+
+/// The double arrow for the sides being resized (1 top, 2 bottom, 4 left, 8 right).
+fn shape_for(sides: u32) -> u32 {
+    if sides == 4 || sides == 8 {
+        SIDEWAYS
+    } else if sides == 1 || sides == 2 {
+        UPRIGHT
+    } else if sides == 5 || sides == 10 {
+        FALLING
+    } else if sides == 6 || sides == 9 {
+        RISING
+    } else {
+        ARROW
+    }
+}
+
+/// What the pointer should look like where it is.
+fn wanted_shape(clients: Vec<Client>, seat: Seat) -> u32 {
+    if seat.drag.mode == RESIZING { return shape_for(seat.drag.edges) }
+    // Over an app, a bar or a menu it stays an arrow.
+    if seat.drag.mode != 0 || seat.pointer.client != 0 { return ARROW }
+    let (_, part) = window_at(clients, seat.x / 256, seat.y / 256)
+    if part > GRIP { shape_for(part - GRIP) } else { ARROW }
+}
+
+/// Shows the pointer of that shape where the seat says it is.
+fn place_cursor(card: i32, output: Output, request: u64, shapes: Vec<Picture>, shape: u32, seat: Seat) needs { Sys, std.Unsafe } {
+    let at = shape.to_u64()
+    if at >= shapes.len() { return }
+    let off: i32 = if shape == ARROW { 0 } else { MIDDLE }
+    let x = unsigned((seat.x / 256).to_i32() - off)
+    let y = unsigned((seat.y / 256).to_i32() - off)
+    set_cursor(card, output, request, CURSOR_IMAGE | CURSOR_MOVE, x, y, shapes[at].handle)
+}
+
 /// Shows the cursor image (`CURSOR_IMAGE`) or moves it (`CURSOR_MOVE`).
 fn set_cursor(card: i32, output: Output, request: u64, flags: u32, x: u32, y: u32, handle: u32) needs { Sys, std.Unsafe } {
     put(request, 0, flags)
@@ -181,14 +269,97 @@ fn set_cursor(card: i32, output: Output, request: u64, flags: u32, x: u32, y: u3
     let _ = Sys.ioctl(card, SET_CURSOR, request)
 }
 
-/// Copies the composed frame to the screen and says it changed: a panel that refreshes
-/// itself would otherwise keep the old one.
-fn flip(card: i32, picture: Picture, frame: u64, dirty: u64) needs { Sys, std.Unsafe } {
-    for y in 0..picture.height {
-        let _ = Sys.copy(picture.pixels + y.to_u64() * picture.pitch.to_u64(), frame + y.to_u64() * picture.width.to_u64() * 4, picture.width.to_u64() * 4)
+/// The pictures the screen shows in turn, and where they are at.
+struct View {
+    pictures: Vec<Picture>
+    front: u64 = 0
+    /// A switch was asked for and the refresh that does it has not happened.
+    pending: bool = false
+    since: u64 = 0
+    /// What the picture at the back lacks: the parts the last frame changed.
+    stale: Vec<Area> = []
+}
+
+/// Where the time goes, written to the log now and then.
+struct Meter {
+    frames: u64 = 0
+    flipped: u64 = 0
+    pixels: u64 = 0
+    draw: u64 = 0
+    present: u64 = 0
+    refreshes: u64 = 0
+    wait: u64 = 0
+}
+
+/// How often the numbers are written.
+const METER_FRAMES: u64 = 120
+/// A switch that never reports back is given up on.
+const FLIP_TIMEOUT_US: u64 = 100000
+
+fn report(mut m: Meter) needs { std.sys.Stdio } {
+    if m.frames == 0 { return }
+    let pixels = m.pixels / m.frames
+    let draw = m.draw / m.frames
+    let present = m.present / m.frames
+    let wait = if m.refreshes == 0 { 0 } else { m.wait / m.refreshes }
+    std.sys.Stdio.eprintln("${m.frames} frames (${m.flipped} by page flip): $pixels pixels each, draw $draw us, present $present us, refresh $wait us")
+    m = Meter {}
+}
+
+/// Copies those parts of the composed frame into a picture.
+fn copy_rects(picture: Picture, frame: u64, rects: Vec<Area>) needs { Sys, std.Unsafe } {
+    for r in rects {
+        let x = r.x.to_u64()
+        for row in r.y..(r.y + r.height) {
+            let y = row.to_u64()
+            let _ = Sys.copy(picture.pixels + y * picture.pitch.to_u64() + x * 4, frame + (y * picture.width.to_u64() + x) * 4, r.width.to_u64() * 4)
+        }
     }
-    put(dirty, 0, picture.fb)
+}
+
+/// Asks for that picture to be shown from the next refresh on, without waiting for it.
+fn page_flip(card: i32, output: Output, fb: u32, request: u64) -> bool needs { Sys, std.Unsafe } {
+    put(request, 0, output.crtc)
+    put(request, 1, fb)
+    put(request, 2, FLIP_EVENT)
+    put(request, 3, 0)
+    put(request, 4, 0)
+    put(request, 5, 0)
+    Sys.ioctl(card, PAGE_FLIP, request) == 0
+}
+
+/// Says which parts of the picture on screen changed: a panel that refreshes itself would
+/// otherwise keep the old ones.
+fn mark_dirty(card: i32, fb: u32, rects: Vec<Area>, dirty: u64, clips: u64) needs { Sys, std.Unsafe } {
+    for i in 0..rects.len() {
+        let r = rects[i]
+        put(clips, i * 2, r.x + r.y * 65536)
+        put(clips, i * 2 + 1, r.x + r.width + (r.y + r.height) * 65536)
+    }
+    put(dirty, 0, fb)
+    put(dirty, 3, rects.len().to_u32())
+    put_long(dirty, 2, clips)
     let _ = Sys.ioctl(card, DIRTY_FB, dirty)
+}
+
+/// Gets the changed parts of the frame onto the screen. True if it went by page flip.
+fn show_frame(mut view: View, card: i32, output: Output, frame: u64, rects: Vec<Area>, request: u64, dirty: u64, clips: u64) -> bool needs { Sys, std.Unsafe } {
+    if view.pictures.len() == 2 {
+        let back = 1 - view.front
+        copy_rects(view.pictures[back], frame, view.stale)
+        copy_rects(view.pictures[back], frame, rects)
+        if page_flip(card, output, view.pictures[back].fb, request) {
+            view.front = back
+            view.stale = rects.clone()
+            view.pending = true
+            return true
+        }
+        // Refused: change the picture on screen instead. Both are then up to date.
+        view.stale = []
+    }
+    copy_rects(view.pictures[view.front], frame, rects)
+    mark_dirty(card, view.pictures[view.front].fb, rects, dirty, clips)
+    false
 }
 
 // --- logind ---
@@ -333,7 +504,7 @@ fn make_keymap(mut seat: Seat) -> u64 needs { Sys, Xkb, std.Unsafe } {
     Xkb.state(keymap)
 }
 
-fn serve_screen(path: str, screenshot: str, seconds: u32, speeds: (u32, u32)) -> u8 needs { Sys, Bus, Xkb, std.Unsafe, std.os.Libc, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.os.Errno } {
+fn serve_screen(path: str, screenshot: str, seconds: u32, speeds: (u32, u32)) -> u8 needs { Sys, Bus, Xkb, std.Unsafe, std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process  } fails { std.sys.IoError, std.os.Errno } {
     if seconds > 0 { let _ = Sys.alarm(seconds) }
     let .Some(login) = connect() else { return 1 }
     let card: i32 = -1
@@ -376,9 +547,14 @@ fn serve_screen(path: str, screenshot: str, seconds: u32, speeds: (u32, u32)) ->
     let width = get(mode, 1) % 65536
     let height = get(mode, 3) / 65536
     let .Some(picture) = make_picture(card, width, height, true) else { return 4 }
+    // With a second picture, frames are switched at the refresh instead of drawn in place.
+    let pictures: Vec<Picture> = []
+    pictures.push(picture)
+    if make_picture(card, width, height, true) is .Some(spare) { pictures.push(spare) }
+    let view = View { pictures: pictures }
     // Composed here first, so the screen never shows a half drawn frame.
     let frame = Sys.malloc(width.to_u64() * height.to_u64() * 4)
-    let d = Desktop { seat: Seat { width: width, height: height, x: width * 128, y: height * 128 } }
+    let d = Desktop { seat: Seat { width: width, height: height, x: width * 128, y: height * 128 }, placements: load_placements() }
     let keyboard = make_keymap(mut d.seat)
     if keyboard == 0 {
         std.sys.Stdio.eprintln("could not build the keymap")
@@ -390,16 +566,29 @@ fn serve_screen(path: str, screenshot: str, seconds: u32, speeds: (u32, u32)) ->
     let listen_fd = listener.borrow().raw_fd()
 
     let dirty = zeroed(6)
-    if !show(card, output, picture.fb, mode) {
+    // Coming from the login screen the session may take a moment to get the display.
+    let _ = session_call(login, c"Activate", c"", 0, 0, 0)
+    let shown = false
+    for _ in 0..50 {
+        shown = show(card, output, picture.fb, mode)
+        if shown { break }
+        // Nothing to wait for but time.
+        let _ = Sys.poll(dirty, 0, 100)
+    }
+    if !shown {
         std.sys.Stdio.eprintln("the kernel refused to show the picture")
         return 6
     }
     let cursor_request = zeroed(7)
-    let arrow = make_picture(card, CURSOR_SIZE, CURSOR_SIZE, false)
-    if arrow is .Some(cursor) {
-        draw_arrow(cursor)
-        set_cursor(card, output, cursor_request, CURSOR_IMAGE | CURSOR_MOVE, d.seat.x / 256, d.seat.y / 256, cursor.handle)
+    let shapes: Vec<Picture> = []
+    for i in 0..SHAPES {
+        let shape: u32 = i
+        let .Some(cursor) = make_picture(card, CURSOR_SIZE, CURSOR_SIZE, false) else { break }
+        if shape == ARROW { draw_arrow(cursor) } else { draw_double_arrow(cursor, shape) }
+        shapes.push(cursor)
     }
+    let shape = ARROW
+    place_cursor(card, output, cursor_request, shapes, shape, d.seat)
     std.sys.Stdio.eprintln("listening on $path; Ctrl+Alt+Backspace leaves")
 
     let set = Sys.malloc((MAX_CLIENTS + 35) * 8)
@@ -410,39 +599,82 @@ fn serve_screen(path: str, screenshot: str, seconds: u32, speeds: (u32, u32)) ->
     let visible = true
     let returned = false
     let changed = true
+    let everything = true
+    let meter = Meter {}
+    let clock = zeroed(4)
+    let flip_request = zeroed(6)
+    let flip_report = zeroed(16)
+    let clips = zeroed(16)
     loop {
         if !serve_bus(login, slot, mut visible, mut returned, mut inputs) { break }
         if returned {
             returned = false
             user.control = false
             user.alt = false
+            // Fingers and buttons may have been let go there too.
+            for i in 0..inputs.len() {
+                let units = inputs[i].touch.units
+                inputs[i] = Device { major: inputs[i].major, minor: inputs[i].minor, fd: inputs[i].fd, touch: Touch { units: units } }
+            }
+            d.seat.held = 0
             // Ctrl and Alt were let go while another console had the keyboard.
             for code in [KEY_LEFTCTRL, KEY_RIGHTCTRL, KEY_LEFTALT, KEY_RIGHTALT] {
                 let _ = act(mut d, keyboard, Input { kind: KEY, time: d.seat.time, first: code, second: 0 })
             }
-            let _ = show(card, output, picture.fb, mode)
-            if arrow is .Some(cursor) {
-                set_cursor(card, output, cursor_request, CURSOR_IMAGE | CURSOR_MOVE, d.seat.x / 256, d.seat.y / 256, cursor.handle)
-            }
+            let _ = show(card, output, view.pictures[view.front].fb, mode)
+            view.pending = false
+            everything = true
+            shape = ARROW
+            place_cursor(card, output, cursor_request, shapes, shape, d.seat)
             changed = true
         }
         if update(mut d, width, height, from_client) { changed = true }
-        if changed && visible {
-            compose(d.clients, d.seat.window, Screen { pixels: frame, width: width, height: height })
-            flip(card, picture, frame, dirty)
-            changed = false
-        }
+        // Before drawing: an app asked for a new size starts on it while we draw.
+        save_placements(mut d)
+        run_asked(mut d, path)
         deliver(mut d)
+        if view.pending && now_us(clock) >= view.since + FLIP_TIMEOUT_US { view.pending = false }
+        // While a frame waits for the refresh, changes pile up and go out in the next one.
+        if changed && visible && !view.pending {
+            let started = now_us(clock)
+            let rects = redraw(mut d, Screen { pixels: frame, width: width, height: height }, everything)
+            everything = false
+            changed = false
+            if !rects.is_empty() {
+                let drawn = now_us(clock)
+                meter.pixels += covered(rects)
+                if show_frame(mut view, card, output, frame, rects, flip_request, dirty, clips) {
+                    meter.flipped += 1
+                }
+                view.since = now_us(clock)
+                meter.frames += 1
+                meter.draw += drawn - started
+                meter.present += view.since - drawn
+                if meter.frames >= METER_FRAMES { report(mut meter) }
+            }
+        }
 
         // The bus, the devices, the listening socket and the clients.
         let watched: Vec<i32> = [Bus.descriptor(login.bus)]
         // A device that was taken away only reports errors; poll skips negative numbers.
         for device in inputs { watched.push(if visible { device.fd } else { -1 }) }
+        let card_at = watched.len()
+        watched.push(card)
         let listen_at = watched.len()
         watched.push(listen_fd)
         for c in d.clients { watched.push(c.fd) }
-        let ready = wait(set, watched.view_of(), 1000)
+        let timeout: i32 = if view.pending { 20 } else if frames_waiting(d) { FRAME_MS.to_i32() } else { 1000 }
+        let ready = wait(set, watched.view_of(), timeout)
 
+        if ready[card_at] && Sys.read(card, flip_report, 64) >= 32 && get(flip_report, 0) == FLIP_DONE && view.pending {
+            view.pending = false
+            meter.refreshes += 1
+            meter.wait += now_us(clock) - view.since
+            // The refresh just happened: the right moment for apps to draw the next one.
+            d.last_frames = 0
+        }
+
+        let moved = false
         if visible {
             for i in 0..inputs.len() {
                 if !ready[i + 1] { continue }
@@ -456,26 +688,33 @@ fn serve_screen(path: str, screenshot: str, seconds: u32, speeds: (u32, u32)) ->
                     let actions = translate(kind, code, signed(value), time.to_u32(), mut touch, mut user)
                     inputs[i] = Device { major: inputs[i].major, minor: inputs[i].minor, fd: inputs[i].fd, touch: touch }
                     for action in actions {
-                        if action.kind == LEAVE {
+                        if action.kind == LEAVE || d.seat.leaving {
                             set_cursor(card, output, cursor_request, CURSOR_IMAGE, 0, 0, 0)
                             if had { let _ = show(card, output, get(before, 4), before + MODE_AT * 4) }
                             for c in mut d.clients { drop_client(mut c) }
+                            report(mut meter)
                             if !screenshot.is_empty() { save(Screen { pixels: frame, width: width, height: height }, screenshot)? }
                             let _ = Bus.disconnect(login.bus)
                             return 0
                         } else if action.kind == SWITCH {
                             let _ = Bus.call(login.bus, c"org.freedesktop.login1", c"/org/freedesktop/login1/seat/self", c"org.freedesktop.login1.Seat", c"SwitchTo", 0, 0, c"u", action.first, 0)
                         } else if act(mut d, keyboard, action) {
-                            set_cursor(card, output, cursor_request, CURSOR_MOVE, d.seat.x / 256, d.seat.y / 256, 0)
+                            moved = true
                         }
                     }
-                    // Keys and clicks may move the focus or a window.
-                    if kind == EV_KEY { changed = true }
+                    // Keys and clicks, including taps, may move the focus or a window.
+                    if kind == EV_KEY || !actions.is_empty() && kind == EV_SYN { changed = true }
                     continue()
                 }
             }
         }
         if serve_ready(mut d, listen_fd, watched.view_of(), ready, listen_at, from_client) { changed = true }
+        // Once per round: windows may also have moved under a still pointer.
+        let looks = wanted_shape(d.clients, d.seat)
+        if visible && (moved || looks != shape) {
+            shape = looks
+            place_cursor(card, output, cursor_request, shapes, shape, d.seat)
+        }
         if reap(mut d) { changed = true }
         continue()
     }
@@ -500,4 +739,11 @@ test "the Spanish keymap is built and tracks Shift" {
 test "reads the pointer speeds and ignores bad ones" {
     assert parse_speeds("touchpad_speed = 70\nmouse_speed=150\n") == (70, 150)
     assert parse_speeds("touchpad_speed = 9000\nmouse_speed = fast") == (100, 100)
+}
+
+test "each side gets its double arrow" {
+    assert shape_for(8) == SIDEWAYS && shape_for(2) == UPRIGHT && shape_for(10) == FALLING
+    assert in_shape(SIDEWAYS, MIDDLE, MIDDLE) && !in_shape(SIDEWAYS, MIDDLE, 3)
+    assert in_shape(UPRIGHT, MIDDLE, 3) && !in_shape(UPRIGHT, 3, MIDDLE)
+    assert in_shape(FALLING, 5, 5) && in_shape(RISING, 19, 5) && !in_shape(FALLING, 19, 5)
 }

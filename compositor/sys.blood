@@ -20,6 +20,7 @@ extern service Sys {
     fn read(fd: i32, buffer: u64, count: u64) -> i64 = "read"
     fn duplicate(fd: i32) -> i32 = "dup"
     fn alarm(seconds: u32) -> u32 = "alarm"
+    fn clock(id: i32, time: u64) -> i32 = "clock_gettime"
     fn copy(to: u64, from: u64, size: u64) -> u64 = "memcpy"
     fn length(text: u64) -> u64 = "strlen"
 }
@@ -70,6 +71,14 @@ const NO_SIGNAL: i32 = 0x4000
 
 fn read_word(address: u64, index: u64) -> u32 needs { std.Unsafe } {
     std.ffi.MutPtr.from_raw<u32>(address).read_at(index)
+}
+
+/// Microseconds on a clock that only goes forward. `room` holds 16 bytes.
+fn now_us(room: u64) -> u64 needs { Sys, std.Unsafe } {
+    // CLOCK_MONOTONIC: seconds, then nanoseconds.
+    let _ = Sys.clock(1, room)
+    let time = std.ffi.MutPtr.from_raw<u64>(room)
+    time.read_at(0) * 1000000 + time.read_at(1) / 1000
 }
 
 fn write_word(address: u64, index: u64, value: u32) needs { std.Unsafe } {

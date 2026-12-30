@@ -6,19 +6,35 @@ const EV_SYN: u32 = 0
 const EV_KEY: u32 = 1
 const EV_REL: u32 = 2
 const EV_ABS: u32 = 3
+const REL_HWHEEL: u32 = 6
 const REL_WHEEL: u32 = 8
+const SYN_REPORT: u32 = 0
+const SYN_DROPPED: u32 = 3
+const ABS_MT_SLOT: u32 = 47
+const ABS_MT_POSITION_X: u32 = 53
+const ABS_MT_POSITION_Y: u32 = 54
+const ABS_MT_TRACKING_ID: u32 = 57
 const KEY_BACKSPACE: u32 = 14
 const KEY_LEFTCTRL: u32 = 29
 const KEY_LEFTALT: u32 = 56
 const KEY_RIGHTCTRL: u32 = 97
 const KEY_RIGHTALT: u32 = 100
 const BTN_LEFT: u32 = 0x110
+const BTN_RIGHT: u32 = 0x111
+const BTN_MIDDLE: u32 = 0x112
 const BTN_TOUCH: u32 = 0x14a
-const BTN_TOOL_FINGER: u32 = 0x145
-const BTN_TOOL_DOUBLETAP: u32 = 0x14d
-/// A touch shorter than this that barely moves is a click.
+/// A touch shorter than this that barely moves is a click. Two or three fingers never land
+/// and leave quite together, so they get longer.
 const TAP_MS: u32 = 180
+const MULTI_TAP_MS: u32 = 250
 const TAP_SLACK: u32 = 40
+/// Touching again this soon after a tap holds the button, to drag.
+const DRAG_MS: u32 = 220
+/// Fingers that press the pad are a right or middle click only if they came down together
+/// and close by. A thumb pressing under a finger that is pointing is a left click.
+const TOGETHER_MS: u32 = 200
+const TOGETHER_MM_ACROSS: i32 = 45
+const TOGETHER_MM_ALONG: i32 = 35
 
 // What an event asks for.
 const MOTION: u32 = 1
@@ -33,20 +49,207 @@ const SWITCH: u32 = 6
 @derive(Copy)
 struct Input { kind: u32, time: u32, first: u32 = 0, second: u32 = 0 }
 
-/// A touchpad says where the finger is; this remembers enough to make movement of it.
+/// One finger on the pad.
 @derive(Copy)
-struct Touch {
+struct Finger {
+    down: bool = false
+    /// The last position reported. The kernel repeats only what changes, so it is kept
+    /// after the finger leaves.
     x: i32 = 0
     y: i32 = 0
-    has_x: bool = false
-    has_y: bool = false
-    /// Two fingers: movement scrolls.
-    two: bool = false
+    /// Where it was at the previous report, once `seen`.
+    last_x: i32 = 0
+    last_y: i32 = 0
+    seen: bool = false
+    since: u32 = 0
+    travelled: u32 = 0
+}
+
+/// What a touchpad has told us, and the gesture going on.
+@derive(Copy)
+struct Touch {
+    fingers: [Finger; 5] = [Finger {}, Finger {}, Finger {}, Finger {}, Finger {}]
+    /// The finger the next events are about.
+    slot: u32 = 0
+    /// The device tells fingers apart.
+    multi: bool = false
+    /// Of the gesture, from the first finger down to the last one up: how many fingers,
+    /// when it began, how far the furthest went and whether the pad was pressed.
+    most: u32 = 0
     started: u32 = 0
     travelled: u32 = 0
-    down: bool = false
+    pressed: bool = false
+    /// The button the press of the pad was taken as, 0 while it is up.
+    held: u32 = 0
+    /// When a one finger tap happened, if the next touch may still drag.
+    tap_at: u32 = 0
+    tapped: bool = false
+    /// Holding the left button since a touch that followed a tap.
+    dragging: bool = false
     /// Sensor units in a millimetre.
     units: u32 = 30
+}
+
+fn fingers_down(touch: Touch) -> u32 {
+    let count: u32 = 0
+    for i in 0..touch.fingers.len() {
+        if touch.fingers[i].down { count += 1 }
+    }
+    count
+}
+
+fn distance(n: i32) -> i32 {
+    if n < 0 { -n } else { n }
+}
+
+/// The button a press of the pad means, from how the fingers on it came down.
+fn pad_button(touch: Touch) -> u32 {
+    let count = fingers_down(touch)
+    if count < 2 { return BTN_LEFT }
+    let first: u64 = 99
+    for i in 0..touch.fingers.len() {
+        let finger = touch.fingers[i]
+        if !finger.down { continue }
+        if first == 99 {
+            first = i
+            continue
+        }
+        let other = touch.fingers[first]
+        let apart = less(finger.since, other.since) + less(other.since, finger.since)
+        if apart > TOGETHER_MS || distance(finger.x - other.x) > TOGETHER_MM_ACROSS * touch.units.to_i32() || distance(finger.y - other.y) > TOGETHER_MM_ALONG * touch.units.to_i32() {
+            return BTN_LEFT
+        }
+    }
+    if count == 2 { BTN_RIGHT } else { BTN_MIDDLE }
+}
+
+fn click_of(mut found: Vec<Input>, time: u32, button: u32) {
+    found.push(Input { kind: BUTTON, time: time, first: button, second: 1 })
+    found.push(Input { kind: BUTTON, time: time, first: button, second: 0 })
+}
+
+/// The pad has finished a report: see what the fingers did.
+fn touch_report(mut touch: Touch, time: u32, user: User) -> Vec<Input> {
+    let found: Vec<Input> = []
+    let count = fingers_down(touch)
+    if count == 0 {
+        if touch.most == 0 { return found }
+        let quick: u32 = if touch.most == 1 { TAP_MS } else { MULTI_TAP_MS }
+        let tap = !touch.pressed && touch.travelled <= TAP_SLACK * touch.most && less(time, touch.started) <= quick
+        if touch.dragging {
+            // Lifting ends the drag; a quick one was simply the second click.
+            found.push(Input { kind: BUTTON, time: time, first: BTN_LEFT, second: 0 })
+            touch.dragging = false
+        } else if tap {
+            let button = if touch.most == 1 { BTN_LEFT } else if touch.most == 2 { BTN_RIGHT } else { BTN_MIDDLE }
+            click_of(mut found, time, button)
+        }
+        touch.tapped = tap && touch.most == 1
+        touch.tap_at = time
+        touch.most = 0
+        return found
+    }
+    if touch.most == 0 {
+        touch.started = time
+        touch.travelled = 0
+        touch.pressed = touch.held != 0
+        if touch.tapped && count == 1 && touch.held == 0 && less(time, touch.tap_at) <= DRAG_MS {
+            found.push(Input { kind: BUTTON, time: time, first: BTN_LEFT, second: 1 })
+            touch.dragging = true
+        }
+        touch.tapped = false
+    } else if touch.dragging && count > 1 && less(time, touch.started) <= 100 {
+        // A second finger straight away: they came to scroll, not to drag.
+        found.push(Input { kind: BUTTON, time: time, first: BTN_LEFT, second: 0 })
+        touch.dragging = false
+    }
+    touch.most = std.num.max(touch.most, count)
+
+    // The pointer follows whichever finger moved most.
+    let dx: i32 = 0
+    let dy: i32 = 0
+    for i in 0..touch.fingers.len() {
+        let finger = touch.fingers[i]
+        if !finger.down { continue }
+        if finger.seen {
+            let across = finger.x - finger.last_x
+            let along = finger.y - finger.last_y
+            let went = wrapped(distance(across) + distance(along))
+            touch.fingers[i].travelled = finger.travelled + went
+            touch.travelled = std.num.max(touch.travelled, finger.travelled + went)
+            if distance(across) + distance(along) > distance(dx) + distance(dy) {
+                dx = across
+                dy = along
+            }
+        }
+        touch.fingers[i].seen = true
+        touch.fingers[i].last_x = finger.x
+        touch.fingers[i].last_y = finger.y
+    }
+    if dx == 0 && dy == 0 { return found }
+    if count == 1 || touch.held != 0 || touch.dragging {
+        let across = finger_motion(dx, touch.units, user.touchpad_speed)
+        let along = finger_motion(dy, touch.units, user.touchpad_speed)
+        found.push(Input { kind: MOTION, time: time, first: wrapped(across), second: wrapped(along) })
+    } else if count == 2 {
+        // Three pixels of scrolling for a millimetre of fingers, along the way they go.
+        let sideways = distance(dx) > distance(dy)
+        let amount = (if sideways { dx } else { dy }) * 768 / touch.units.to_i32()
+        found.push(Input { kind: SCROLL, time: time, first: wrapped(amount), second: if sideways { 1u32 } else { 0u32 } })
+    }
+    found
+}
+
+/// A button of a mouse, or the pad being pressed.
+fn press(mut touch: Touch, code: u32, value: i32, time: u32) -> Vec<Input> {
+    let found: Vec<Input> = []
+    if value == 1 {
+        if fingers_down(touch) == 0 {
+            found.push(Input { kind: BUTTON, time: time, first: code, second: 1 })
+            return found
+        }
+        // A press is not also a tap, and a drag already holds the button.
+        touch.pressed = true
+        if touch.dragging { return found }
+        touch.held = if code == BTN_LEFT { pad_button(touch) } else { code }
+        found.push(Input { kind: BUTTON, time: time, first: touch.held, second: 1 })
+    } else if touch.held != 0 {
+        found.push(Input { kind: BUTTON, time: time, first: touch.held, second: 0 })
+        touch.held = 0
+    } else if !touch.dragging {
+        found.push(Input { kind: BUTTON, time: time, first: code, second: 0 })
+    }
+    found
+}
+
+/// What the pad says about its fingers. One that cannot tell them apart is one finger.
+fn finger_event(mut touch: Touch, code: u32, value: i32, time: u32) {
+    if code == ABS_MT_SLOT {
+        touch.multi = true
+        touch.slot = wrapped(value)
+        return
+    }
+    if code == ABS_MT_TRACKING_ID { touch.multi = true }
+    let at: u64 = if touch.multi { touch.slot.to_u64() } else { 0 }
+    if at >= touch.fingers.len() { return }
+    if code == ABS_MT_TRACKING_ID {
+        if value < 0 {
+            touch.fingers[at].down = false
+        } else {
+            land(mut touch, at, time)
+        }
+    } else if code == ABS_MT_POSITION_X || code == 0 && !touch.multi {
+        touch.fingers[at].x = value
+    } else if code == ABS_MT_POSITION_Y || code == 1 && !touch.multi {
+        touch.fingers[at].y = value
+    }
+}
+
+fn land(mut touch: Touch, at: u64, time: u32) {
+    touch.fingers[at].down = true
+    touch.fingers[at].seen = false
+    touch.fingers[at].since = time
+    touch.fingers[at].travelled = 0
 }
 
 /// Screen pixels for a millimetre of finger at normal speed.
@@ -77,35 +280,25 @@ fn wrapped(n: i32) -> u32 {
     unsigned(n)
 }
 
-/// One evdev event of a device. Most give one action, a tap gives a click.
+/// One evdev event of a device. What fingers do shows when a report is complete.
 fn translate(kind: u32, code: u32, value: i32, time: u32, mut touch: Touch, mut user: User) -> Vec<Input> {
     let found: Vec<Input> = []
-    let dx: i32 = 0
-    let dy: i32 = 0
+    if kind == EV_SYN && code == SYN_REPORT {
+        return touch_report(mut touch, time, user)
+    }
+    if kind == EV_SYN && code == SYN_DROPPED {
+        // Events were lost, lifts maybe among them: forget the fingers, and no tap.
+        for i in 0..touch.fingers.len() { touch.fingers[i].down = false }
+        touch.pressed = true
+        return found
+    }
     if kind == EV_KEY && code == BTN_TOUCH {
-        if value == 1 {
-            touch = Touch { started: time, down: true, two: touch.two, units: touch.units }
-        } else {
-            if touch.down && !touch.two && touch.travelled <= TAP_SLACK && time - touch.started <= TAP_MS {
-                found.push(Input { kind: BUTTON, time: time, first: BTN_LEFT, second: 1 })
-                found.push(Input { kind: BUTTON, time: time, first: BTN_LEFT, second: 0 })
-            }
-            touch = Touch { units: touch.units }
-        }
-    } else if kind == EV_KEY && (code == BTN_TOOL_FINGER || code == BTN_TOOL_DOUBLETAP) {
-        if value == 1 {
-            touch.two = code == BTN_TOOL_DOUBLETAP
-            // The reported position jumps when the number of fingers changes.
-            touch.has_x = false
-            touch.has_y = false
+        if !touch.multi {
+            if value == 1 { land(mut touch, 0, time) } else { touch.fingers[0].down = false }
         }
     } else if kind == EV_KEY && code >= 0x100 {
         // Mouse buttons; the rest are tools and gestures.
-        // A click that pressed the pad is not also a tap.
-        if touch.down { touch.travelled = TAP_SLACK + 1 }
-        if code >= 0x110 && code <= 0x112 && value < 2 {
-            found.push(Input { kind: BUTTON, time: time, first: code, second: value.to_u32() })
-        }
+        if code >= BTN_LEFT && code <= BTN_MIDDLE && value < 2 { return press(mut touch, code, value, time) }
     } else if kind == EV_KEY {
         if code == KEY_LEFTCTRL || code == KEY_RIGHTCTRL { user.control = value != 0 }
         if code == KEY_LEFTALT || code == KEY_RIGHTALT { user.alt = value != 0 }
@@ -120,34 +313,14 @@ fn translate(kind: u32, code: u32, value: i32, time: u32, mut touch: Touch, mut 
             found.push(Input { kind: KEY, time: time, first: code, second: value.to_u32() })
         }
     } else if kind == EV_REL {
-        if code == 0 { dx = value }
-        if code == 1 { dy = value }
+        let step = value * 256 * user.mouse_speed.to_i32() / 100
+        if code == 0 { found.push(Input { kind: MOTION, time: time, first: wrapped(step), second: 0 }) }
+        if code == 1 { found.push(Input { kind: MOTION, time: time, first: 0, second: wrapped(step) }) }
         // A wheel notch up is positive; on the screen that scrolls towards negative.
         if code == REL_WHEEL { found.push(Input { kind: SCROLL, time: time, first: wrapped(-value * 15 * 256) }) }
-    } else if kind == EV_ABS && code == 0 {
-        if touch.has_x { dx = value - touch.x }
-        touch.x = value
-        touch.has_x = true
-    } else if kind == EV_ABS && code == 1 {
-        if touch.has_y { dy = value - touch.y }
-        touch.y = value
-        touch.has_y = true
-    }
-    if dx != 0 || dy != 0 {
-        if touch.down {
-            let far = wrapped(if dx < 0 { -dx } else { dx }) + wrapped(if dy < 0 { -dy } else { dy })
-            touch.travelled += far
-        }
-        if touch.two {
-            // Three pixels of scrolling for a millimetre of fingers.
-            if dy != 0 { found.push(Input { kind: SCROLL, time: time, first: wrapped(dy * 768 / touch.units.to_i32()) }) }
-        } else {
-            // A mouse counts in its own steps; a touchpad goes through the curve.
-            let finger = kind == EV_ABS
-            let across = if finger { finger_motion(dx, touch.units, user.touchpad_speed) } else { dx * 256 * user.mouse_speed.to_i32() / 100 }
-            let along = if finger { finger_motion(dy, touch.units, user.touchpad_speed) } else { dy * 256 * user.mouse_speed.to_i32() / 100 }
-            found.push(Input { kind: MOTION, time: time, first: wrapped(across), second: wrapped(along) })
-        }
+        if code == REL_HWHEEL { found.push(Input { kind: SCROLL, time: time, first: wrapped(value * 15 * 256), second: 1 }) }
+    } else if kind == EV_ABS {
+        finger_event(mut touch, code, value, time)
     }
     found
 }
@@ -175,8 +348,8 @@ fn act(mut d: Desktop, keyboard: u64, action: Input) -> bool needs { Xkb, std.Un
     } else if action.kind == SCROLL {
         for c in mut d.clients {
             if c.id == d.seat.pointer.client && c.pointer != 0 {
-                // wl_pointer.axis(time, vertical, amount in fixed point)
-                message(mut c.out, c.pointer, 4, [action.time, 0, action.first])
+                // wl_pointer.axis(time, 0 down or 1 across, amount in fixed point)
+                message(mut c.out, c.pointer, 4, [action.time, action.second, action.first])
             }
         }
     } else if action.kind == KEY {
@@ -210,24 +383,104 @@ fn act(mut d: Desktop, keyboard: u64, action: Input) -> bool needs { Xkb, std.Un
     false
 }
 
+/// Feeds events and returns what they asked for.
+fn feed(mut touch: Touch, mut user: User, time: u32, events: Vec<(u32, u32, i32)>) -> Vec<Input> {
+    let found: Vec<Input> = []
+    for e in events {
+        for action in translate(e.0, e.1, e.2, time, mut touch, mut user) { found.push(action) }
+    }
+    for action in translate(EV_SYN, SYN_REPORT, 0, time, mut touch, mut user) { found.push(action) }
+    found
+}
+
+/// Finger `slot` lands at (`x`, `y`).
+fn down(slot: i32, x: i32, y: i32) -> Vec<(u32, u32, i32)> {
+    [(EV_ABS, ABS_MT_SLOT, slot), (EV_ABS, ABS_MT_TRACKING_ID, 7), (EV_ABS, ABS_MT_POSITION_X, x), (EV_ABS, ABS_MT_POSITION_Y, y)]
+}
+
+fn move_to(slot: i32, x: i32, y: i32) -> Vec<(u32, u32, i32)> {
+    [(EV_ABS, ABS_MT_SLOT, slot), (EV_ABS, ABS_MT_POSITION_X, x), (EV_ABS, ABS_MT_POSITION_Y, y)]
+}
+
+fn up(slot: i32) -> Vec<(u32, u32, i32)> {
+    [(EV_ABS, ABS_MT_SLOT, slot), (EV_ABS, ABS_MT_TRACKING_ID, -1)]
+}
+
 test "a short still touch clicks, a long one does not" {
     let touch = Touch {}
     let user = User {}
-    assert translate(EV_KEY, BTN_TOUCH, 1, 1000, mut touch, mut user).is_empty()
-    assert translate(EV_ABS, 0, 500, 1010, mut touch, mut user).is_empty()
-    assert translate(EV_KEY, BTN_TOUCH, 0, 1100, mut touch, mut user).len() == 2
-    let _ = translate(EV_KEY, BTN_TOUCH, 1, 2000, mut touch, mut user)
-    assert translate(EV_KEY, BTN_TOUCH, 0, 2900, mut touch, mut user).is_empty()
+    assert feed(mut touch, mut user, 1000, down(0, 500, 500)).is_empty()
+    let tap = feed(mut touch, mut user, 1100, up(0))
+    assert tap.len() == 2 && tap[0].first == BTN_LEFT
+    assert feed(mut touch, mut user, 2000, down(0, 500, 500)).is_empty()
+    assert feed(mut touch, mut user, 2900, up(0)).is_empty()
 }
 
-test "movement, scrolling and our shortcuts" {
+test "two fingers tap for a right click, three for the middle one" {
+    let touch = Touch {}
+    let user = User {}
+    let _ = feed(mut touch, mut user, 1000, down(0, 500, 500))
+    let _ = feed(mut touch, mut user, 1020, down(1, 900, 500))
+    assert feed(mut touch, mut user, 1100, up(0)).is_empty()
+    let tap = feed(mut touch, mut user, 1120, up(1))
+    assert tap.len() == 2 && tap[0].first == BTN_RIGHT
+    for slot in 0..3 { let _ = feed(mut touch, mut user, 3000, down(slot.to_u32().to_i32(), 500, 500)) }
+    let _ = feed(mut touch, mut user, 3100, up(0))
+    let _ = feed(mut touch, mut user, 3100, up(1))
+    assert feed(mut touch, mut user, 3100, up(2))[0].first == BTN_MIDDLE
+}
+
+test "tapping and touching again drags, or clicks twice" {
+    let touch = Touch {}
+    let user = User {}
+    let _ = feed(mut touch, mut user, 1000, down(0, 500, 500))
+    let _ = feed(mut touch, mut user, 1080, up(0))
+    let held = feed(mut touch, mut user, 1150, down(0, 500, 500))
+    assert held.len() == 1 && held[0].second == 1
+    assert feed(mut touch, mut user, 1400, move_to(0, 700, 500))[0].kind == MOTION
+    let dropped = feed(mut touch, mut user, 1900, up(0))
+    assert dropped.len() == 1 && dropped[0].second == 0
+    // Two quick taps: a press and release each.
+    let _ = feed(mut touch, mut user, 5000, down(0, 500, 500))
+    assert feed(mut touch, mut user, 5060, up(0)).len() == 2
+    assert feed(mut touch, mut user, 5120, down(0, 500, 500)).len() == 1
+    assert feed(mut touch, mut user, 5180, up(0)).len() == 1
+}
+
+test "holding the pad with one finger, another moves the pointer" {
+    let touch = Touch {}
+    let user = User {}
+    let _ = feed(mut touch, mut user, 1000, down(0, 1500, 900))
+    // The thumb arrives later, below, and presses: still a left click.
+    let _ = feed(mut touch, mut user, 2000, down(1, 1500, 1900))
+    let pressed = feed(mut touch, mut user, 2010, [(EV_KEY, BTN_LEFT, 1)])
+    assert pressed.len() == 1 && pressed[0].first == BTN_LEFT
+    let moved = feed(mut touch, mut user, 2100, move_to(0, 1800, 900))
+    assert moved.len() == 1 && moved[0].kind == MOTION && signed(moved[0].first) > 0
+    assert feed(mut touch, mut user, 2200, [(EV_KEY, BTN_LEFT, 0)])[0].second == 0
+}
+
+test "two fingers that land together right click and scroll" {
+    let touch = Touch {}
+    let user = User {}
+    let _ = feed(mut touch, mut user, 1000, down(0, 500, 500))
+    let _ = feed(mut touch, mut user, 1030, down(1, 900, 500))
+    let pressed = feed(mut touch, mut user, 1200, [(EV_KEY, BTN_LEFT, 1)])
+    assert pressed[0].first == BTN_RIGHT
+    let released = feed(mut touch, mut user, 1300, [(EV_KEY, BTN_LEFT, 0)])
+    assert released[0].first == BTN_RIGHT && released[0].second == 0
+    let down_scroll = feed(mut touch, mut user, 1400, move_to(1, 900, 800))
+    assert down_scroll[0].kind == SCROLL && down_scroll[0].second == 0
+    assert feed(mut touch, mut user, 1500, move_to(0, 800, 500))[0].second == 1
+}
+
+test "a mouse and our shortcuts" {
     let touch = Touch {}
     let user = User {}
     let moved = translate(EV_REL, 0, -3, 1, mut touch, mut user)
     assert moved[0].kind == MOTION && signed(moved[0].first) == -3 * 256
-    let _ = translate(EV_KEY, BTN_TOOL_DOUBLETAP, 1, 1, mut touch, mut user)
-    let _ = translate(EV_ABS, 1, 100, 1, mut touch, mut user)
-    assert translate(EV_ABS, 1, 140, 2, mut touch, mut user)[0].kind == SCROLL
+    assert translate(EV_KEY, BTN_LEFT, 1, 1, mut touch, mut user).len() == 1
+    assert translate(EV_KEY, BTN_LEFT, 0, 1, mut touch, mut user).len() == 1
     let _ = translate(EV_KEY, KEY_LEFTCTRL, 1, 3, mut touch, mut user)
     let _ = translate(EV_KEY, KEY_LEFTALT, 1, 3, mut touch, mut user)
     assert translate(EV_KEY, KEY_BACKSPACE, 1, 3, mut touch, mut user)[0].kind == LEAVE
@@ -249,8 +502,8 @@ test "the touchpad is finer when slow and follows the speed setting" {
 test "pressing the pad does not also tap" {
     let touch = Touch {}
     let user = User {}
-    let _ = translate(EV_KEY, BTN_TOUCH, 1, 10, mut touch, mut user)
-    assert translate(EV_KEY, BTN_LEFT, 1, 20, mut touch, mut user).len() == 1
-    let _ = translate(EV_KEY, BTN_LEFT, 0, 60, mut touch, mut user)
-    assert translate(EV_KEY, BTN_TOUCH, 0, 80, mut touch, mut user).is_empty()
+    let _ = feed(mut touch, mut user, 10, down(0, 500, 500))
+    assert feed(mut touch, mut user, 20, [(EV_KEY, BTN_LEFT, 1)]).len() == 1
+    let _ = feed(mut touch, mut user, 60, [(EV_KEY, BTN_LEFT, 0)])
+    assert feed(mut touch, mut user, 80, up(0)).is_empty()
 }

@@ -132,6 +132,52 @@ which produces an `EVENT_TICK`.
 - C variadic functions work when declared with fixed arguments of integer and pointer size.
 - A function name must be unique across the files of a namespace.
 
+- Each `xdg_surface.configure` needs a new serial: Qt silently ignores one it has already
+  applied, so with a constant serial only the first size ever takes effect.
+
+- Firefox draws its whole window on a sub-surface: without painting those it is a black box.
+- Send `wl_callback.done` for frames about once per refresh, not at commit, or apps redraw
+  as fast as they can.
+- Send a new size only after the app has drawn the last one, and draw the frame at the size
+  of what it drew, so the border never runs ahead of the contents.
+
+## Drawing only what changed
+
+- `compositor/damage.blood` lists what each frame paints and compares it with the last one.
+  Anything new that changes how a surface is drawn must go into `Item`, or it stays stale.
+- `WM_DEBUG=1` (nested mode) compares every partial frame with a full redraw and prints
+  `damage check` if they differ. Run real apps with it after touching the drawing.
+- `WM_CLICK="x y x2 y2"` drags, to test moving and resizing.
+- On the screen, frames go out by page flip; `~/.local/state/clot/wm.log` gets the timings
+  every 120 frames.
+- `str` never copies: a `@derive(Copy)` struct cannot hold one.
+- `max` is not a bare name: use `std.num.max`.
+
+## Apps with their own title bar
+
+- Never name a destroyed surface in an event: a `leave` for one is a fatal protocol error
+  (Firefox crashed on it). Anything that remembers a surface must forget it in `surface_gone`.
+- Their resize handles live in the shadow, outside the window geometry, where we send no
+  pointer: the compositor resizes them from a band around the window instead.
+- `WM_CLICK` takes several gestures separated by commas, a second apart. To wait, click on
+  empty desktop.
+
+## Input
+
+- Touchpads are followed finger by finger (`ABS_MT_*`); gestures are decided at
+  `SYN_REPORT`. The kernel repeats only the values that change.
+- While a button is held the pointer stays with the surface that got the press.
+- `WM_CLICK="x y n"` turns the wheel, `WM_CLICK="57"` presses Super+Space (evdev codes).
+
+## Packages for other Clot apps
+
+Tried with 0.0.26: an app in one repository using a library with C code from another by
+Git tag.
+
+- A fetched package's name is lower-case words joined by dots (`clot.ui`), no hyphens, and
+  all it declares must be in the namespace of the same name.
+- The app needs `allow_ffi: true` on that `Dep`; `blood pkg lock` pins commit and hash.
+
 ## Testing the dock
 
 It needs a compositor that lists windows, which KWin does not. Run a headless labwc:

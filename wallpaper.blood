@@ -66,7 +66,8 @@ fn run_wallpaper() -> u8 needs { Bar } {
         let event = Bar.next(mut width, mut height)
         if event == EVENT_DRAW {
             draw_wallpaper(width, height)
-        } else if event != EVENT_CLICK && event != EVENT_KEY {
+        } else if event == EVENT_CLOSED {
+            // Clicks, keys and the wheel mean nothing here; only being closed ends it.
             break
         }
         continue()

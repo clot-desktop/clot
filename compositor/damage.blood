@@ -1,0 +1,268 @@
+/// What is on screen, what changed since the last frame, and drawing only that.
+///
+/// Each frame lists what would be painted, back to front. Comparing that list with the
+/// previous one finds what appeared, left or moved; what apps drew into comes from their own
+/// damage. Only those rectangles are composed again.
+namespace wm
+
+const PLANE: u32 = 0
+const WINDOW_ITEM: u32 = 1
+const CHILD: u32 = 2
+const MENU: u32 = 3
+/// Past this many separate rectangles, one that covers them all is cheaper.
+const MAX_RECTS: u64 = 8
+
+/// Something painted: a surface, where it may paint and everything that changes how.
+@derive(Copy)
+struct Item {
+    client: u32
+    surface: u32
+    kind: u32
+    area: Area
+    /// Where the surface's own top left corner lands.
+    left: i32
+    top: i32
+    focused: bool = false
+    filled: bool = false
+    /// The title bar's text, boiled down to a number: text cannot sit in a copied value.
+    title: u64 = 0
+}
+
+fn fingerprint(text: str) -> u64 {
+    let h: u64 = 0
+    for c in text.chars() { h = (h * 131 + c.to_u64()) % 1000000007 }
+    h
+}
+
+fn nothing() -> Area {
+    Area { x: 0, y: 0, width: 0, height: 0 }
+}
+
+fn is_empty(a: Area) -> bool {
+    a.width == 0 || a.height == 0
+}
+
+/// The part two areas share.
+fn overlap(a: Area, b: Area) -> Area {
+    let x = std.num.max(a.x, b.x)
+    let y = std.num.max(a.y, b.y)
+    let width = less(min(a.x + a.width, b.x + b.width), x)
+    let height = less(min(a.y + a.height, b.y + b.height), y)
+    if width == 0 || height == 0 { return nothing() }
+    Area { x: x, y: y, width: width, height: height }
+}
+
+/// The smallest area that covers both.
+fn join(a: Area, b: Area) -> Area {
+    if is_empty(a) { return b }
+    if is_empty(b) { return a }
+    let x = min(a.x, b.x)
+    let y = min(a.y, b.y)
+    Area { x: x, y: y, width: std.num.max(a.x + a.width, b.x + b.width) - x, height: std.num.max(a.y + a.height, b.y + b.height) - y }
+}
+
+/// The part of `clip` covered by a rectangle that may start left of or above the screen.
+fn placed(left: i32, top: i32, width: u32, height: u32, clip: Area) -> Area {
+    let right = left + width.to_i32()
+    let bottom = top + height.to_i32()
+    if right <= 0 || bottom <= 0 { return nothing() }
+    let x: u32 = if left < 0 { 0 } else { left.to_u32() }
+    let y: u32 = if top < 0 { 0 } else { top.to_u32() }
+    overlap(Area { x: x, y: y, width: right.to_u32() - x, height: bottom.to_u32() - y }, clip)
+}
+
+/// Adds a rectangle to redraw, melting together those that overlap.
+fn add_rect(mut rects: Vec<Area>, added: Area) {
+    if is_empty(added) { return }
+    let merged = added
+    let kept: Vec<Area> = []
+    for old in rects {
+        if !is_empty(overlap(old, merged)) || kept.len() + 1 >= MAX_RECTS {
+            merged = join(old, merged)
+        } else {
+            kept.push(old)
+        }
+    }
+    kept.push(merged)
+    rects = kept
+}
+
+/// Sub-surfaces of `parent`, whose top left corner is at (`left`, `top`), inside `clip`.
+fn add_children(mut items: Vec<Item>, c: Client, parent: u32, left: i32, top: i32, clip: Area) {
+    for sf in c.surfaces {
+        if sf.sub == 0 || sf.sub_parent != parent || !sf.mapped { continue }
+        let x = left + signed(sf.sub_x)
+        let y = top + signed(sf.sub_y)
+        items.push(Item { client: c.id, surface: sf.id, kind: CHILD, area: placed(x, y, sf.width, sf.height, clip), left: x, top: y })
+        add_children(mut items, c, sf.id, x, y, clip)
+    }
+}
+
+fn add_layer(mut items: Vec<Item>, clients: Vec<Client>, layer: u32) {
+    for c in clients {
+        for sf in c.surfaces {
+            if sf.mapped && sf.role != 0 && sf.layer == layer {
+                let area = Area { x: sf.x, y: sf.y, width: sf.width, height: sf.height }
+                items.push(Item { client: c.id, surface: sf.id, kind: PLANE, area: area, left: sf.x.to_i32(), top: sf.y.to_i32() })
+                add_children(mut items, c, sf.id, sf.x.to_i32(), sf.y.to_i32(), area)
+            }
+        }
+    }
+}
+
+/// Everything to paint, the one at the back first.
+fn scene_of(clients: Vec<Client>, focused: Target) -> Vec<Item> {
+    let items: Vec<Item> = []
+    add_layer(mut items, clients, 0)
+    for window in stacked(clients) {
+        for c in clients {
+            if c.id != window.client { continue }
+            for sf in c.surfaces {
+                if sf.id != window.surface { continue }
+                let (width, height) = view_size(sf)
+                let title: u32 = if sf.decorated { TITLE } else { 0 }
+                let frame = Area { x: less(sf.x, BORDER), y: less(sf.y, title + BORDER), width: width + BORDER * 2, height: height + title + BORDER * 2 }
+                let left = sf.x.to_i32() - sf.geometry_x.to_i32()
+                let top = sf.y.to_i32() - sf.geometry_y.to_i32()
+                items.push(Item { client: c.id, surface: sf.id, kind: WINDOW_ITEM, area: frame, left: left, top: top, focused: focused == window, filled: sf.sent_states >= 2, title: fingerprint(sf.title) })
+                add_children(mut items, c, sf.id, left, top, Area { x: sf.x, y: sf.y, width: width, height: height })
+            }
+        }
+    }
+    for layer in 1..LAYERS { add_layer(mut items, clients, layer) }
+    // Menus on top of everything.
+    for popup in popups(clients) {
+        for c in clients {
+            if c.id != popup.client { continue }
+            for sf in c.surfaces {
+                if sf.id != popup.surface { continue }
+                let area = Area { x: sf.x, y: sf.y, width: sf.sent_width, height: sf.sent_height }
+                let left = sf.x.to_i32() - sf.geometry_x.to_i32()
+                let top = sf.y.to_i32() - sf.geometry_y.to_i32()
+                items.push(Item { client: c.id, surface: sf.id, kind: MENU, area: area, left: left, top: top })
+                add_children(mut items, c, sf.id, left, top, area)
+            }
+        }
+    }
+    items
+}
+
+fn draw_item(clients: Vec<Client>, item: Item, screen: Screen) needs { std.Unsafe } {
+    for c in clients {
+        if c.id != item.client { continue }
+        for sf in c.surfaces {
+            if sf.id != item.surface { continue }
+            if item.kind == WINDOW_ITEM {
+                paint_window(sf, item.focused, screen)
+            } else if item.kind == MENU {
+                paint(sf, item.area, sf.geometry_x, sf.geometry_y, screen)
+            } else {
+                let from_x = (item.area.x.to_i32() - item.left).to_u32()
+                let from_y = (item.area.y.to_i32() - item.top).to_u32()
+                paint(sf, item.area, from_x, from_y, screen)
+            }
+        }
+    }
+}
+
+/// Paints the scene inside the screen's clip.
+fn compose(clients: Vec<Client>, scene: Vec<Item>, screen: Screen) needs { std.Unsafe } {
+    fill(screen, screen.clip, BACKGROUND)
+    for item in scene {
+        if is_empty(overlap(item.area, screen.clip)) { continue }
+        draw_item(clients, item, screen)
+    }
+}
+
+/// Painted the same way at the same place. What it shows is told apart by its damage.
+fn same_item(a: Item, b: Item) -> bool {
+    a.client == b.client && a.surface == b.surface && a.kind == b.kind && a.area.x == b.area.x && a.area.y == b.area.y && a.area.width == b.area.width && a.area.height == b.area.height && a.left == b.left && a.top == b.top && a.focused == b.focused && a.filled == b.filled && a.title == b.title
+}
+
+/// What the app drew into a surface since the last frame, on the screen.
+fn drawn_into(clients: Vec<Client>, item: Item) -> Area {
+    let found = nothing()
+    for c in clients {
+        if c.id != item.client { continue }
+        for sf in c.surfaces {
+            if sf.id != item.surface || is_empty(sf.changed) { continue }
+            let x = item.left + sf.changed.x.to_i32()
+            let y = item.top + sf.changed.y.to_i32()
+            found = placed(x, y, sf.changed.width, sf.changed.height, item.area)
+        }
+    }
+    found
+}
+
+/// The rectangles that differ between the last frame and this one.
+fn changes(before: Vec<Item>, now: Vec<Item>, clients: Vec<Client>, bounds: Area) -> Vec<Area> {
+    let rects: Vec<Area> = []
+    for i in 0..std.num.max(before.len(), now.len()) {
+        if i < before.len() && i < now.len() && same_item(before[i], now[i]) {
+            add_rect(mut rects, overlap(drawn_into(clients, now[i]), bounds))
+            continue
+        }
+        if i < before.len() { add_rect(mut rects, overlap(before[i].area, bounds)) }
+        if i < now.len() { add_rect(mut rects, overlap(now[i].area, bounds)) }
+    }
+    rects
+}
+
+fn forget_changes(mut c: Client) {
+    for sf in mut c.surfaces { sf.changed = nothing() }
+}
+
+/// Brings `screen`, which holds the last frame, up to date and returns what was redrawn:
+/// nothing if the picture is the same. With `all`, everything is drawn.
+fn redraw(mut d: Desktop, screen: Screen, all: bool) -> Vec<Area> needs { std.Unsafe } {
+    let scene = scene_of(d.clients, d.seat.window)
+    let bounds = Area { x: 0, y: 0, width: screen.width, height: screen.height }
+    let rects: Vec<Area> = []
+    if all {
+        rects.push(bounds)
+    } else {
+        rects = changes(d.scene, scene, d.clients, bounds)
+    }
+    for c in mut d.clients { forget_changes(mut c) }
+    for rect in rects {
+        compose(d.clients, scene, Screen { pixels: screen.pixels, width: screen.width, height: screen.height, clip: rect })
+    }
+    d.scene = scene
+    rects
+}
+
+test "overlapping rectangles melt and separate ones stay apart" {
+    let rects: Vec<Area> = []
+    add_rect(mut rects, Area { x: 0, y: 0, width: 10, height: 10 })
+    add_rect(mut rects, Area { x: 100, y: 0, width: 10, height: 10 })
+    assert rects.len() == 2
+    add_rect(mut rects, Area { x: 5, y: 5, width: 10, height: 10 })
+    assert rects.len() == 2
+    assert rects[1].width == 15 && rects[1].height == 15
+    for i in 0..20 { add_rect(mut rects, Area { x: i.to_u32() * 20, y: 200, width: 5, height: 5 }) }
+    assert rects.len() <= MAX_RECTS
+}
+
+test "only what moved or was drawn into is redrawn" {
+    let bounds = Area { x: 0, y: 0, width: 960, height: 540 }
+    let c = Client { id: 1, fd: -1, out: std.bytes.Bytes.new() }
+    c.surfaces.push(Surface { id: 7, toplevel: 1, mapped: true, x: 100, y: 100, sent_width: 200, sent_height: 100, width: 200, height: 100, frames: [], pixels: [] })
+    let clients: Vec<Client> = []
+    clients.push(move c)
+    let focus = Target { client: 0, surface: 0 }
+    let before = scene_of(clients, focus)
+    assert changes(before, scene_of(clients, focus), clients, bounds).is_empty()
+
+    for c in mut clients {
+        for sf in mut c.surfaces { sf.changed = Area { x: 10, y: 20, width: 8, height: 4 } }
+    }
+    let typed = changes(before, scene_of(clients, focus), clients, bounds)
+    assert typed.len() == 1
+    assert typed[0].x == 110 && typed[0].y == 120 && typed[0].width == 8
+
+    for c in mut clients {
+        for sf in mut c.surfaces { sf.x = 500 }
+    }
+    let moved = changes(before, scene_of(clients, focus), clients, bounds)
+    assert moved.len() == 2
+}

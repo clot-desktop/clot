@@ -14,8 +14,14 @@ struct Surface {
     focused_sent: bool = false
     /// The app asked us to draw its title bar.
     decorated: bool = false
-    /// Covered by a maximized window.
+    /// A menu whose parent is not on screen.
     hidden: bool = false
+    /// Fills the screen; the float fields keep the size it goes back to.
+    maximized: bool = false
+    /// Belongs to another window, so it does not take the app's remembered place.
+    dialog: bool = false
+    /// The user changed its place or size since it was last written down.
+    touched: bool = false
     title: str = ""
     /// Where a free window is and how big: its content, the title bar goes above. A zero
     /// width means it has not been placed yet.
@@ -26,6 +32,18 @@ struct Surface {
     /// Higher is in front.
     stack: u32 = 0
     sent_states: u32 = 0
+    /// A size was sent and the app has not drawn since.
+    waiting: bool = false
+    geometry_width: u32 = 0
+    geometry_height: u32 = 0
+    /// While resizing from the left or the top, the side that stays put.
+    keep_right: u32 = 0
+    keep_bottom: u32 = 0
+    /// Sub-surfaces: the object, the surface it sits on and where (signed).
+    sub: u32 = 0
+    sub_parent: u32 = 0
+    sub_x: u32 = 0
+    sub_y: u32 = 0
     app_id: str = ""
     minimized: bool = false
     /// Menus: the popup object, its place among them and what it hangs from.
@@ -56,6 +74,10 @@ struct Surface {
     has_attach: bool = false
     frames: Vec<u32>
     pixels: Vec<u32>
+    /// Damage the app declared for its next commit, and what commits have changed since
+    /// the last frame. Both in surface coordinates.
+    pending: Area = Area { x: 0, y: 0, width: 0, height: 0 }
+    changed: Area = Area { x: 0, y: 0, width: 0, height: 0 }
 }
 
 const TOP: u32 = 1
@@ -69,9 +91,14 @@ const BORDER: u32 = 2
 const FOCUSED: u32 = 0xdc1f3a
 const UNFOCUSED: u32 = 0x262626
 
-/// Where a frame is being composed.
+/// Where a frame is being composed. Nothing outside `clip` is touched.
 @derive(Copy)
-struct Screen { pixels: u64, width: u32, height: u32 }
+struct Screen {
+    pixels: u64
+    width: u32
+    height: u32
+    clip: Area = Area { x: 0, y: 0, width: 65535, height: 65535 }
+}
 
 /// A rectangle on the screen.
 @derive(Copy)
@@ -174,7 +201,7 @@ fn position(sf: Surface, reserved: u32, screen_width: u32, screen_height: u32) -
 }
 
 /// Positions every surface and tells each window its size and whether it has the keyboard.
-fn arrange(mut clients: Vec<Client>, focused: Target, maximized: Target, width: u32, height: u32, tiling: bool, mut next_order: u32) {
+fn arrange(mut clients: Vec<Client>, focused: Target, placements: Vec<Placement>, width: u32, height: u32, tiling: bool, mut next_order: u32) {
     for c in mut clients {
         for sf in mut c.surfaces {
             if sf.toplevel != 0 && sf.committed && sf.order == 0 {
@@ -187,13 +214,22 @@ fn arrange(mut clients: Vec<Client>, focused: Target, maximized: Target, width: 
     // Windows end where a bar at the bottom begins.
     let usable = less(height, reserved_height(clients, true))
     let orders = window_orders(clients)
+    // Where windows already are, so that a new one does not land exactly on another.
+    let taken: Vec<(u32, u32)> = []
+    for c in clients {
+        for sf in c.surfaces {
+            if sf.toplevel != 0 && sf.float_width != 0 { taken.push((sf.float_x, sf.float_y)) }
+        }
+    }
     for c in mut clients {
         for sf in mut c.surfaces {
             if sf.toplevel != 0 && sf.order != 0 && !sf.minimized {
-                let big = maximized.client == c.id && maximized.surface == sf.id
-                sf.hidden = maximized.client != 0 && !big
+                let big = sf.maximized
                 let title: u32 = if sf.decorated { TITLE } else { 0 }
-                if sf.float_width == 0 { place_new(mut sf, reserved, width, usable) }
+                if sf.float_width == 0 {
+                    place_new(mut sf, reserved, width, usable)
+                    recall(mut sf, placements, taken, reserved, width, usable)
+                }
                 let filled = big || tiling
                 let area = if filled {
                     let frame = if big { tile(0, 1, reserved, width, usable) } else { tile(place_of(orders, sf.order), orders.len().to_u32(), reserved, width, usable) }
@@ -206,11 +242,20 @@ fn arrange(mut clients: Vec<Client>, focused: Target, maximized: Target, width: 
                 let active = focused.client == c.id && focused.surface == sf.id
                 // Bits: activated, and filling a space it did not choose.
                 let states: u32 = (if active { 1 } else { 0 }) + (if filled { 2 } else { 0 })
-                if area.width != sf.sent_width || area.height != sf.sent_height || states != sf.sent_states {
-                    configure_window(mut c.out, sf.toplevel, sf.xdg, area, states)
+                // One size at a time: a slow app is not flooded while it is being resized.
+                let resized = area.width != sf.sent_width || area.height != sf.sent_height
+                if states != sf.sent_states || (resized && !sf.waiting) {
+                    sf.waiting = true
+                    c.serial += 1
+                    configure_window(mut c.out, sf.toplevel, sf.xdg, area, states, c.serial)
                     sf.sent_width = area.width
                     sf.sent_height = area.height
                     sf.sent_states = states
+                }
+                if !filled {
+                    let (shown_width, shown_height) = view_size(sf)
+                    if sf.keep_right != 0 { sf.x = less(sf.keep_right, shown_width) }
+                    if sf.keep_bottom != 0 { sf.y = less(sf.keep_bottom, shown_height) }
                 }
             } else if sf.role != 0 {
                 // The screen may have changed size since this surface was told its own.
@@ -232,7 +277,7 @@ fn arrange(mut clients: Vec<Client>, focused: Target, maximized: Target, width: 
 
 /// `xdg_toplevel.configure` with its states (1 is maximized and 4 activated), then
 /// `xdg_surface.configure`.
-fn configure_window(mut out: std.bytes.Bytes, toplevel: u32, xdg: u32, area: Area, states: u32) {
+fn configure_window(mut out: std.bytes.Bytes, toplevel: u32, xdg: u32, area: Area, states: u32, serial: u32) {
     if states == 3 {
         message(mut out, toplevel, 0, [area.width, area.height, 8, 1, 4])
     } else if states == 2 {
@@ -242,7 +287,7 @@ fn configure_window(mut out: std.bytes.Bytes, toplevel: u32, xdg: u32, area: Are
     } else {
         message(mut out, toplevel, 0, [area.width, area.height, 0])
     }
-    message(mut out, xdg, 0, [1])
+    message(mut out, xdg, 0, [serial])
 }
 
 /// Gives a new free window its size and a place a step away from the previous one.
@@ -254,6 +299,37 @@ fn place_new(mut sf: Surface, top: u32, screen_width: u32, usable: u32) {
     let step = less(sf.order, 1) % 6
     sf.float_x = screen_width / 10 + step * 40
     sf.float_y = top + title + 20 + step * 32
+}
+
+/// Moves a new window to where the user last left one of its app.
+fn recall(mut sf: Surface, placements: Vec<Placement>, taken: [(u32, u32)], top: u32, screen_width: u32, usable: u32) {
+    if sf.dialog || sf.app_id.is_empty() { return }
+    let title: u32 = if sf.decorated { TITLE } else { 0 }
+    for i in 0..placements.len() {
+        if placements[i].app != sf.app_id { continue }
+        // The screen may be smaller than when it was written down.
+        sf.float_width = min(placements[i].width, screen_width)
+        sf.float_height = min(placements[i].height, less(usable, top + title))
+        sf.float_x = min(placements[i].x, less(screen_width, 40))
+        sf.float_y = std.num.max(top + title, min(placements[i].y, less(usable, 40)))
+        if placements[i].maximized { sf.maximized = true }
+        // A second window of the app goes a step aside.
+        for place in taken {
+            if place.0 == sf.float_x && place.1 == sf.float_y {
+                sf.float_x += 32
+                sf.float_y += 32
+            }
+        }
+    }
+}
+
+/// The size a window has on screen. A free one is as big as what the app last drew, so the
+/// frame never runs ahead of its contents; a maximized or tiled one fills its place.
+fn view_size(sf: Surface) -> (u32, u32) {
+    let width = if sf.geometry_width > 0 { sf.geometry_width } else { sf.width }
+    let height = if sf.geometry_height > 0 { sf.geometry_height } else { sf.height }
+    if sf.sent_states >= 2 || width == 0 || height == 0 { return (sf.sent_width, sf.sent_height) }
+    (width, height)
 }
 
 /// The windows on screen, the one at the back first.
@@ -295,67 +371,45 @@ fn raise(mut clients: Vec<Client>, window: Target, mut top: u32) {
     }
 }
 
-/// Paints everything: wallpaper, windows, then bars and menus.
-fn compose(clients: Vec<Client>, focused: Target, screen: Screen) needs { std.Unsafe } {
-    fill(screen, Area { x: 0, y: 0, width: screen.width, height: screen.height }, BACKGROUND)
-    paint_layer(clients, 0, screen)
-    for window in stacked(clients) {
-        for c in clients {
-            if c.id != window.client { continue }
-            for sf in c.surfaces {
-                if sf.id == window.surface { paint_window(sf, focused == window, screen) }
-            }
-        }
-    }
-    for layer in 1..LAYERS { paint_layer(clients, layer, screen) }
-    // Menus on top of everything.
-    for popup in popups(clients) {
-        for c in clients {
-            if c.id != popup.client { continue }
-            for sf in c.surfaces {
-                if sf.id == popup.surface {
-                    paint(sf, Area { x: sf.x, y: sf.y, width: sf.sent_width, height: sf.sent_height }, sf.geometry_x, sf.geometry_y, screen)
-                }
-            }
-        }
-    }
-}
-
-fn paint_layer(clients: Vec<Client>, layer: u32, screen: Screen) needs { std.Unsafe } {
-    for c in clients {
-        for sf in c.surfaces {
-            if sf.mapped && sf.role != 0 && sf.layer == layer {
-                paint(sf, Area { x: sf.x, y: sf.y, width: sf.width, height: sf.height }, 0, 0, screen)
-            }
-        }
-    }
-}
-
 fn paint_window(sf: Surface, focused: bool, screen: Screen) needs { std.Unsafe } {
-    let area = Area { x: sf.x, y: sf.y, width: sf.sent_width, height: sf.sent_height }
+    let (width, height) = view_size(sf)
+    let area = Area { x: sf.x, y: sf.y, width: width, height: height }
     let title: u32 = if sf.decorated { TITLE } else { 0 }
     let frame = Area { x: less(area.x, BORDER), y: less(area.y, title + BORDER), width: area.width + BORDER * 2, height: area.height + title + BORDER * 2 }
     fill(screen, frame, if focused { FOCUSED } else { UNFOCUSED })
     fill(screen, area, BACKGROUND)
     paint(sf, area, sf.geometry_x, sf.geometry_y, screen)
-    if sf.decorated { draw_title(sf, focused, screen) }
+    if sf.decorated { draw_title(sf, width, focused, screen) }
+    // Three steps of dots in the corner that resizes.
+    if sf.decorated && sf.sent_states < 2 {
+        let right = area.x + area.width
+        let bottom = area.y + area.height
+        for row in 0..3 {
+            for col in 0..(row + 1) {
+                let x = less(right, col.to_u32() * 4 + 4)
+                let y = less(bottom, (2 - row).to_u32() * 4 + 4)
+                fill(screen, Area { x: x, y: y, width: 2, height: 2 }, FOCUSED)
+            }
+        }
+    }
 }
 
 fn fill(screen: Screen, area: Area, color: u32) needs { std.Unsafe } {
-    for y in area.y..min(area.y + area.height, screen.height) {
+    let part = overlap(overlap(area, screen.clip), Area { x: 0, y: 0, width: screen.width, height: screen.height })
+    for y in part.y..(part.y + part.height) {
         let row = (y * screen.width).to_u64()
-        for x in area.x..min(area.x + area.width, screen.width) { write_word(screen.pixels, row + x.to_u64(), color) }
+        for x in part.x..(part.x + part.width) { write_word(screen.pixels, row + x.to_u64(), color) }
     }
 }
 
 /// Copies a surface into `area`, starting at (`from_x`, `from_y`) inside it.
 fn paint(sf: Surface, area: Area, from_x: u32, from_y: u32, screen: Screen) needs { std.Unsafe } {
-    let width = min(min(area.width, less(sf.width, from_x)), less(screen.width, area.x))
-    let height = min(min(area.height, less(sf.height, from_y)), less(screen.height, area.y))
-    for y in 0..height {
-        let row = ((area.y + y) * screen.width + area.x).to_u64()
-        let from = ((from_y + y) * sf.width + from_x).to_u64()
-        for x in 0..width {
+    let wanted = Area { x: area.x, y: area.y, width: min(area.width, less(sf.width, from_x)), height: min(area.height, less(sf.height, from_y)) }
+    let part = overlap(overlap(wanted, screen.clip), Area { x: 0, y: 0, width: screen.width, height: screen.height })
+    for y in 0..part.height {
+        let row = ((part.y + y) * screen.width + part.x).to_u64()
+        let from = ((from_y + part.y - area.y + y) * sf.width + from_x + part.x - area.x).to_u64()
+        for x in 0..part.width {
             let pixel = sf.pixels[from + x.to_u64()]
             // Bars and menus leave fully transparent pixels around what they draw. Windows
             // may use a format with no alpha, so theirs are always copied.

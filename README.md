@@ -124,10 +124,17 @@ and paste between its own apps and the task bar work.
 | | |
 |---|---|
 | Move a window | drag its title bar, or <kbd>Alt</kbd> + left drag |
-| Resize it | drag its bottom right corner, or <kbd>Alt</kbd> + right drag |
-| Minimize, maximize, close | the title bar buttons |
-| Next window, close it | <kbd>Alt</kbd> + <kbd>J</kbd>, <kbd>Alt</kbd> + <kbd>Q</kbd> |
+| Resize it | drag an edge or corner, or <kbd>Alt</kbd> + right drag |
+| Minimize, maximize, close | the title bar buttons; dragging a maximized window restores it |
+| Launcher, terminal, power menu | <kbd>Super</kbd> + <kbd>Space</kbd>, <kbd>Enter</kbd>, <kbd>Esc</kbd>; asking again closes a menu |
+| Close a window, leave | <kbd>Super</kbd> + <kbd>Q</kbd>, <kbd>Super</kbd> + <kbd>Shift</kbd> + <kbd>E</kbd> |
+| Next window | <kbd>Alt</kbd> + <kbd>J</kbd> |
 | Free windows or tiles | <kbd>Alt</kbd> + <kbd>T</kbd> |
+
+Each app's window opens where you last left one.
+
+On the touchpad, tap with one, two or three fingers for a left, right or middle click; tap and
+touch again to drag; or hold the pad down with one finger and move with another.
 
 It can also drive the screen itself, without another window manager: from a text console
 (<kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>F5</kbd>) run `compositor/start.sh`, and leave with
@@ -140,6 +147,9 @@ Pointer speed there is set in `~/.config/clot/config`, in percent:
 touchpad_speed = 100
 mouse_speed = 100
 ```
+
+`sudo ./install.sh` also adds it to the login screen as "Clot (own window manager,
+experimental)", next to the labwc session. Its log is `~/.local/state/clot/wm.log`.
 
 It does not yet share the clipboard with the outer desktop or drag
 and drop, and apps have to draw in software.

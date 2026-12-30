@@ -1,0 +1,125 @@
+/// Where each app's window was left, so that it opens there next time.
+namespace wm
+
+/// The last place and size the user gave a window of an app.
+struct Placement {
+    app: str
+    x: u32
+    y: u32
+    width: u32
+    height: u32
+    maximized: bool
+}
+
+/// One line per app: `x y width height maximized app`. Lines that do not read are dropped.
+fn parse_placements(text: str) -> Vec<Placement> {
+    let found: Vec<Placement> = []
+    for line in text.lines() {
+        let parts = line.split(" ")
+        if parts.len() < 6 { continue }
+        let app = ""
+        for i in 5..parts.len() {
+            if i > 5 { app.push(" ") }
+            app.push(parts[i])
+        }
+        try {
+            let x = std.num.parse_u64(parts[0])?.to_u32()
+            let y = std.num.parse_u64(parts[1])?.to_u32()
+            let width = std.num.parse_u64(parts[2])?.to_u32()
+            let height = std.num.parse_u64(parts[3])?.to_u32()
+            found.push(Placement { app: app.clone(), x: x, y: y, width: width, height: height, maximized: parts[4] == "1" })
+        } catch {
+            _ => {}
+        }
+    }
+    found
+}
+
+fn placements_text(placements: Vec<Placement>) -> str {
+    let out = ""
+    for p in placements {
+        let big = if p.maximized { "1" } else { "0" }
+        out.push("${p.x} ${p.y} ${p.width} ${p.height} $big ${p.app}\n")
+    }
+    out
+}
+
+/// Notes the windows the user just moved, resized or maximized. True if there were any.
+fn note_placements(mut c: Client, mut placements: Vec<Placement>) -> bool {
+    let noted = false
+    for sf in mut c.surfaces {
+        // Not yet placed: there is nothing to remember until it is.
+        if !sf.touched || sf.float_width == 0 { continue }
+        sf.touched = false
+        // A dialog shares its app's name and must not pass its size on to the app.
+        if sf.app_id.is_empty() || sf.dialog { continue }
+        let left = Placement { app: sf.app_id.clone(), x: sf.float_x, y: sf.float_y, width: sf.float_width, height: sf.float_height, maximized: sf.maximized }
+        let at = placements.len()
+        for i in 0..placements.len() {
+            if placements[i].app == sf.app_id { at = i }
+        }
+        if at == placements.len() { placements.push(move left) } else { placements[at] = left }
+        noted = true
+    }
+    noted
+}
+
+/// The file that keeps them.
+fn placements_path() -> Option<str> needs { std.sys.Env } {
+    let .Some(home) = std.sys.Env.var("HOME") else { return .None }
+    .Some(std.path.join(home, ".local/state/clot/windows"))
+}
+
+fn load_placements() -> Vec<Placement> needs { std.sys.Env, std.sys.Fs } {
+    let text = ""
+    if placements_path() is .Some(path) {
+        try {
+            text = std.sys.Fs.read_text(path)?
+        } catch {
+            _ => {}
+        }
+    }
+    parse_placements(text)
+}
+
+/// Writes down what changed. Losing it only means a window opens at its usual size.
+fn save_placements(mut d: Desktop) needs { std.sys.Env, std.sys.Fs } {
+    let changed = false
+    for c in mut d.clients {
+        if note_placements(mut c, mut d.placements) { changed = true }
+    }
+    if !changed { return }
+    if placements_path() is .Some(path) {
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_str(placements_text(d.placements))
+        try {
+            std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move bytes))?
+        } catch {
+            _ => {}
+        }
+    }
+}
+
+test "placements survive being written and read" {
+    let list = parse_placements("10 20 300 200 1 org.kde.konsole\nnot a line\n5 6 7 8 0 an app\n")
+    assert list.len() == 2
+    assert list[0].maximized && list[0].width == 300
+    assert list[1].app == "an app" && !list[1].maximized
+    assert parse_placements(placements_text(list)).len() == 2
+}
+
+test "a new window takes its app's place, a dialog does not" {
+    let placements = parse_placements("200 150 400 300 0 konsole\n")
+    let sf = Surface { id: 1, toplevel: 2, order: 1, app_id: "konsole", frames: [], pixels: [] }
+    place_new(mut sf, 30, 960, 540)
+    recall(mut sf, placements, [], 30, 960, 540)
+    assert sf.float_x == 200 && sf.float_width == 400 && !sf.maximized
+    let taken: Vec<(u32, u32)> = [(200, 150)]
+    recall(mut sf, placements, taken, 30, 960, 540)
+    assert sf.float_x == 232
+    let dialog = Surface { id: 3, toplevel: 4, order: 2, app_id: "konsole", dialog: true, frames: [], pixels: [] }
+    place_new(mut dialog, 30, 960, 540)
+    let before = dialog.float_x
+    recall(mut dialog, placements, [], 30, 960, 540)
+    assert dialog.float_x == before
+}
