@@ -111,6 +111,15 @@ which produces an `EVENT_TICK`.
   (`live_view`): move the loop into a `fn(mut c: Client)`.
 - An untyped list literal in a `for` needs a type: bind it first, `let a: [u32; 3] = [..]`.
 
+- A buffer to hand to C is a `Vec<u8>`: `let v: Vec<u8> = []` and `push` in a loop.
+  `[0u8; 16]` is an array and does not convert.
+
+## Testing the dock
+
+It needs a compositor that lists windows, which KWin does not. Run a headless labwc:
+`WLR_BACKENDS=headless WLR_RENDERER=pixman labwc -C <empty dir>` with a private
+`XDG_RUNTIME_DIR`. Put `dock = always` in a temporary `HOME` to snapshot the open panel.
+
 ## Testing notifications
 
 Inside the `dbus-run-session` below, start `./clot notify`, then use `notify-send`.

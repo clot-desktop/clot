@@ -1,0 +1,101 @@
+/// The task bar: floats at the bottom with the open windows, and can hide itself.
+namespace clot
+
+const ITEM_WIDTH: u32 = 140
+const DOCK_PADDING: u32 = 6
+/// What is left on the screen edge while hidden, to bring it back with the pointer.
+const HANDLE: u32 = 3
+
+/// The surface includes the gap below the panel, so the pointer at the very edge of the
+/// screen is still on it and it does not hide and show in a loop.
+fn dock_size(count: u32, open: bool, margin: u32) -> (u32, u32) {
+    if count == 0 { return (0, 0) }
+    let width = count * ITEM_WIDTH + DOCK_PADDING * 2
+    let height = if open { HEIGHT + margin } else { HANDLE }
+    (width, height)
+}
+
+/// Which task is at `x`, `.None` on the padding.
+fn task_at(x: u32, count: u32) -> Option<u32> {
+    if x < DOCK_PADDING { return .None }
+    let i = (x - DOCK_PADDING) / ITEM_WIDTH
+    if i < count { .Some(i) } else { .None }
+}
+
+fn layout_dock(open: bool, config: Config) needs { Bar } {
+    let (width, height) = dock_size(Bar.window_count(), open || config.dock == "always", config.dock_margin)
+    Bar.reserve(if config.dock == "always" { height } else { 0 })
+    Bar.resize(width, height)
+}
+
+fn draw_dock(width: u32, height: u32, config: Config) needs { Bar } {
+    // Only the handle fits: a short line in the accent color.
+    if height <= HANDLE {
+        Bar.rect(width / 2 - 24, 0, 48, HANDLE, config.accent)
+        Bar.commit()
+        return
+    }
+    Bar.rect(0, 0, width, HEIGHT, RULE)
+    Bar.rect(1, 1, width - 2, HEIGHT - 2, BACKGROUND)
+    for i in 0..Bar.window_count() {
+        let x = DOCK_PADDING + i * ITEM_WIDTH
+        let flags = Bar.window_flags(i)
+        let focused = flags % 2 == 1
+        let minimized = flags / 2 % 2 == 1
+        let color = if focused { FOREGROUND } else if minimized { RULE + 0x222222 } else { DIM }
+        mark(x + 8, (HEIGHT - DOTS * PITCH) / 2)
+        // Sixteen bytes of the name is what fits beside the mark.
+        let name: Vec<u8> = []
+        for _ in 0..16 { name.push(0) }
+        let len = Bar.window_name(i, mut name).to_u64()
+        let _ = Bar.text(x + 8 + DOTS * PITCH + 8, 0, name[0..len], color)
+        if focused { Bar.rect(x + 8, HEIGHT - 4, ITEM_WIDTH - 16, 2, config.accent) }
+    }
+    Bar.commit()
+}
+
+fn run_dock(config: Config) -> u8 needs { Bar } {
+    if config.dock == "off" { return 0 }
+    if Bar.open(4, 0, 0) != 0 { return 1 }
+    let open = false
+    let value: u32 = 0
+    let extra: u32 = 0
+    loop {
+        let event = Bar.next(mut value, mut extra)
+        if event == EVENT_DRAW {
+            draw_dock(value, extra, config)
+        } else if event == EVENT_WINDOWS {
+            layout_dock(open, config)
+        } else if event == EVENT_HOVER {
+            if value == 1 {
+                Bar.wake_at(0)
+                open = true
+                layout_dock(open, config)
+            } else {
+                Bar.wake_at(Bar.now_ms() + config.dock_delay)
+            }
+        } else if event == EVENT_TICK {
+            open = false
+            layout_dock(open, config)
+        } else if event == EVENT_CLICK {
+            if task_at(value, Bar.window_count()) is .Some(i) { Bar.window_click(i) }
+        } else if event != EVENT_KEY && event != EVENT_SCROLL {
+            break
+        }
+        continue()
+    }
+    0
+}
+
+test "the dock grows with the windows and hides to a handle" {
+    assert dock_size(0, true, 8) == (0, 0)
+    assert dock_size(2, true, 8) == (ITEM_WIDTH * 2 + DOCK_PADDING * 2, HEIGHT + 8)
+    assert dock_size(2, false, 8) == (ITEM_WIDTH * 2 + DOCK_PADDING * 2, HANDLE)
+}
+
+test "a click lands on its task" {
+    assert task_at(0, 2).is_none()
+    assert (task_at(DOCK_PADDING, 2) ?? 9) == 0
+    assert (task_at(DOCK_PADDING + ITEM_WIDTH, 2) ?? 9) == 1
+    assert task_at(DOCK_PADDING + ITEM_WIDTH * 2, 2).is_none()
+}

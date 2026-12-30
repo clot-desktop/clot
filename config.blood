@@ -5,6 +5,12 @@ pub struct Config {
     terminal: str = "konsole"
     files: str = "dolphin"
     accent: u32 = 0xdc1f3a
+    /// The task bar: `autohide`, `always` or `off`.
+    dock: str = "autohide"
+    /// Milliseconds before it hides again.
+    dock_delay: u64 = 600
+    /// Pixels between it and the bottom of the screen.
+    dock_margin: u32 = 8
 }
 
 /// `#rrggbb`, or `.None` if it is anything else.
@@ -27,6 +33,18 @@ fn parse_color(text: str) -> Option<u32> {
     .Some(color)
 }
 
+/// A decimal number up to `limit`.
+fn parse_number(text: str, limit: u32) -> Option<u32> {
+    let n: u32 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < '0' || b > '9' { return .None }
+        n = n * 10 + (b - '0').to_u32()
+        if n > limit { return .None }
+    }
+    .Some(n)
+}
+
 /// Unknown keys and bad values keep the default.
 fn parse_config(text: str) -> Config {
     let config = Config {}
@@ -40,6 +58,15 @@ fn parse_config(text: str) -> Config {
         if key == "files" { config.files = value.clone() }
         if key == "accent" {
             if parse_color(value) is .Some(color) { config.accent = color }
+        }
+        if key == "dock" && (value == "autohide" || value == "always" || value == "off") {
+            config.dock = value.clone()
+        }
+        if key == "dock_delay" {
+            if parse_number(value, 10000) is .Some(n) { config.dock_delay = n.to_u64() }
+        }
+        if key == "dock_margin" {
+            if parse_number(value, 200) is .Some(n) { config.dock_margin = n }
         }
     }
     config
@@ -69,4 +96,12 @@ test "reads the keys it knows and keeps the rest at their defaults" {
     assert c.files == "dolphin"
     assert parse_color("red").is_none()
     assert parse_color("#12345g").is_none()
+}
+
+test "reads the dock settings and ignores bad ones" {
+    let c = parse_config("dock = always\ndock_delay = 250\ndock_margin = 900\n")
+    assert c.dock == "always"
+    assert c.dock_delay == 250
+    assert c.dock_margin == 8
+    assert parse_config("dock = sideways").dock == "autohide"
 }

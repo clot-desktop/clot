@@ -18,9 +18,19 @@
 /* The XML names an argument "namespace", which is fine in C. */
 #include "layer-shell.h"
 #include "notify.h"
+#include "toplevels.h"
 
-enum { EVENT_CLOSED, EVENT_DRAW, EVENT_CLICK, EVENT_KEY, EVENT_SCROLL, EVENT_NOTE, EVENT_NOTE_GONE, EVENT_TICK };
+enum { EVENT_CLOSED, EVENT_DRAW, EVENT_CLICK, EVENT_KEY, EVENT_SCROLL, EVENT_NOTE, EVENT_NOTE_GONE, EVENT_TICK,
+    EVENT_WINDOWS, EVENT_HOVER };
 #define ROW 30
+#define MAX_WINDOWS 32
+
+/* An open window, as told by the compositor. */
+struct window {
+    struct zwlr_foreign_toplevel_handle_v1 *handle;
+    char app_id[64], title[128];
+    int activated, minimized;
+};
 
 static struct {
     struct wl_display *display;
@@ -44,7 +54,12 @@ static struct {
     uint32_t keys[64][2];
     unsigned key_head, key_tail;
     int running, dirty, configured;
-    uint32_t mode; /* 0 bar, 1 centered window, 2 wallpaper, 3 notifications */
+    uint32_t mode; /* 0 bar, 1 centered window, 2 wallpaper, 3 notifications, 4 dock */
+    uint32_t reserve; /* dock only: space kept free for it */
+    struct zwlr_foreign_toplevel_manager_v1 *toplevels;
+    struct window windows[MAX_WINDOWS];
+    unsigned window_count;
+    int windows_changed, hover, hover_changed;
     uint64_t wake_at; /* monotonic ms, 0 for never */
     int clicked;
     uint32_t click_x;
@@ -158,8 +173,8 @@ void bar_commit(void) {
 }
 
 /* --- events --- */
-static void pointer_enter(void *d, struct wl_pointer *p, uint32_t serial, struct wl_surface *s, wl_fixed_t x, wl_fixed_t y) { bar.pointer_x = wl_fixed_to_double(x); bar.pointer_y = wl_fixed_to_double(y); }
-static void pointer_leave(void *d, struct wl_pointer *p, uint32_t serial, struct wl_surface *s) {}
+static void pointer_enter(void *d, struct wl_pointer *p, uint32_t serial, struct wl_surface *s, wl_fixed_t x, wl_fixed_t y) { bar.pointer_x = wl_fixed_to_double(x); bar.pointer_y = wl_fixed_to_double(y); bar.hover = 1; bar.hover_changed = 1; }
+static void pointer_leave(void *d, struct wl_pointer *p, uint32_t serial, struct wl_surface *s) { bar.hover = 0; bar.hover_changed = 1; }
 static void pointer_motion(void *d, struct wl_pointer *p, uint32_t time, wl_fixed_t x, wl_fixed_t y) { bar.pointer_x = wl_fixed_to_double(x); bar.pointer_y = wl_fixed_to_double(y); }
 static void pointer_button(void *d, struct wl_pointer *p, uint32_t serial, uint32_t time, uint32_t button, uint32_t state) {
     if (button == BTN_LEFT && state == WL_POINTER_BUTTON_STATE_PRESSED && bar.pointer_x >= 0) {
@@ -234,6 +249,89 @@ static void layer_configure(void *d, struct zwlr_layer_surface_v1 *layer, uint32
 static void layer_closed(void *d, struct zwlr_layer_surface_v1 *layer) { bar.running = 0; }
 static const struct zwlr_layer_surface_v1_listener layer_listener = { layer_configure, layer_closed };
 
+/* --- open windows --- */
+static struct window *window_of(struct zwlr_foreign_toplevel_handle_v1 *handle) {
+    for (unsigned i = 0; i < bar.window_count; i++)
+        if (bar.windows[i].handle == handle) return &bar.windows[i];
+    return NULL;
+}
+static void window_title(void *d, struct zwlr_foreign_toplevel_handle_v1 *h, const char *title) {
+    struct window *w = window_of(h);
+    if (w) snprintf(w->title, sizeof w->title, "%s", title);
+}
+static void window_app_id(void *d, struct zwlr_foreign_toplevel_handle_v1 *h, const char *app_id) {
+    struct window *w = window_of(h);
+    if (w) snprintf(w->app_id, sizeof w->app_id, "%s", app_id);
+}
+static void window_output(void *d, struct zwlr_foreign_toplevel_handle_v1 *h, struct wl_output *o) {}
+static void window_state(void *d, struct zwlr_foreign_toplevel_handle_v1 *h, struct wl_array *states) {
+    struct window *w = window_of(h);
+    if (!w) return;
+    w->activated = w->minimized = 0;
+    uint32_t *state;
+    wl_array_for_each(state, states) {
+        if (*state == ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_STATE_ACTIVATED) w->activated = 1;
+        if (*state == ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_STATE_MINIMIZED) w->minimized = 1;
+    }
+}
+static void window_done(void *d, struct zwlr_foreign_toplevel_handle_v1 *h) { bar.windows_changed = 1; }
+static void window_closed(void *d, struct zwlr_foreign_toplevel_handle_v1 *h) {
+    struct window *w = window_of(h);
+    if (w) {
+        unsigned after = bar.window_count - (unsigned)(w - bar.windows) - 1;
+        memmove(w, w + 1, after * sizeof *w);
+        bar.window_count--;
+        bar.windows_changed = 1;
+    }
+    zwlr_foreign_toplevel_handle_v1_destroy(h);
+}
+static void window_parent(void *d, struct zwlr_foreign_toplevel_handle_v1 *h, struct zwlr_foreign_toplevel_handle_v1 *parent) {}
+static const struct zwlr_foreign_toplevel_handle_v1_listener window_listener = {
+    .title = window_title, .app_id = window_app_id, .output_enter = window_output,
+    .output_leave = window_output, .state = window_state, .done = window_done,
+    .closed = window_closed, .parent = window_parent,
+};
+static void manager_toplevel(void *d, struct zwlr_foreign_toplevel_manager_v1 *m, struct zwlr_foreign_toplevel_handle_v1 *h) {
+    if (bar.window_count == MAX_WINDOWS) { zwlr_foreign_toplevel_handle_v1_destroy(h); return; }
+    bar.windows[bar.window_count++] = (struct window){ .handle = h };
+    zwlr_foreign_toplevel_handle_v1_add_listener(h, &window_listener, NULL);
+}
+static void manager_finished(void *d, struct zwlr_foreign_toplevel_manager_v1 *m) {}
+static const struct zwlr_foreign_toplevel_manager_v1_listener manager_listener = { manager_toplevel, manager_finished };
+
+uint32_t bar_window_count(void) { return bar.window_count; }
+
+/* Copies the app's name (the last part of its id, or the title) and returns its length. */
+uint32_t bar_window_name(uint32_t i, uint8_t *out, size_t n) {
+    if (i >= bar.window_count) return 0;
+    const struct window *w = &bar.windows[i];
+    const char *dot = strrchr(w->app_id, '.');
+    const char *name = dot && dot[1] ? dot + 1 : w->app_id[0] ? w->app_id : w->title;
+    size_t len = strlen(name);
+    if (len > n) len = n;
+    while (len && (name[len] & 0xc0) == 0x80) len--; /* never cut a character in half */
+    memcpy(out, name, len);
+    return (uint32_t)len;
+}
+
+/* 1 focused, 2 minimized. */
+uint32_t bar_window_flags(uint32_t i) {
+    if (i >= bar.window_count) return 0;
+    return (bar.windows[i].activated ? 1 : 0) | (bar.windows[i].minimized ? 2 : 0);
+}
+
+/* What a click on a task does: minimize the focused window, bring back any other. */
+void bar_window_click(uint32_t i) {
+    if (i >= bar.window_count || !bar.seat) return;
+    struct window *w = &bar.windows[i];
+    if (w->activated && !w->minimized) {
+        zwlr_foreign_toplevel_handle_v1_set_minimized(w->handle);
+    } else {
+        zwlr_foreign_toplevel_handle_v1_unset_minimized(w->handle);
+        zwlr_foreign_toplevel_handle_v1_activate(w->handle, bar.seat);
+    }
+}
+
 static void registry_global(void *d, struct wl_registry *r, uint32_t name, const char *iface, uint32_t version) {
     if (!strcmp(iface, wl_compositor_interface.name))
         bar.compositor = wl_registry_bind(r, name, &wl_compositor_interface, version < 6 ? version : 6);
@@ -244,6 +342,10 @@ static void registry_global(void *d, struct wl_registry *r, uint32_t name, const
         wl_seat_add_listener(bar.seat, &seat_listener, NULL);
     } else if (!strcmp(iface, zwlr_layer_shell_v1_interface.name))
         bar.layer_shell = wl_registry_bind(r, name, &zwlr_layer_shell_v1_interface, 1);
+    else if (!strcmp(iface, zwlr_foreign_toplevel_manager_v1_interface.name) && bar.mode == 4) {
+        bar.toplevels = wl_registry_bind(r, name, &zwlr_foreign_toplevel_manager_v1_interface, version < 3 ? version : 3);
+        zwlr_foreign_toplevel_manager_v1_add_listener(bar.toplevels, &manager_listener, NULL);
+    }
 }
 static void registry_remove(void *d, struct wl_registry *r, uint32_t name) {}
 static const struct wl_registry_listener registry_listener = { registry_global, registry_remove };
@@ -262,8 +364,8 @@ static void create_surface(uint32_t mode, uint32_t width, uint32_t height) {
     wl_surface_add_listener(bar.surface, &surface_listener, NULL);
     static const uint32_t layers[] = { ZWLR_LAYER_SHELL_V1_LAYER_TOP,
         ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND,
-        ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY };
-    static const char *names[] = { "clot-bar", "clot-launcher", "clot-wallpaper", "clot-notifications" };
+        ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, ZWLR_LAYER_SHELL_V1_LAYER_TOP };
+    static const char *names[] = { "clot-bar", "clot-launcher", "clot-wallpaper", "clot-notifications", "clot-dock" };
     uint32_t sides = ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT |
         ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT;
     bar.layer = zwlr_layer_shell_v1_get_layer_surface(bar.layer_shell, bar.surface, NULL,
@@ -279,6 +381,10 @@ static void create_surface(uint32_t mode, uint32_t width, uint32_t height) {
     } else if (mode == 2) {
         zwlr_layer_surface_v1_set_anchor(bar.layer, sides | ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM);
         zwlr_layer_surface_v1_set_exclusive_zone(bar.layer, -1);
+    } else if (mode == 4) {
+        /* Anchored to one edge only, so it floats centered. */
+        zwlr_layer_surface_v1_set_anchor(bar.layer, ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM);
+        zwlr_layer_surface_v1_set_exclusive_zone(bar.layer, bar.reserve);
     } else {
         zwlr_layer_surface_v1_set_anchor(bar.layer, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP |
             ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
@@ -297,7 +403,13 @@ static void destroy_surface(void) {
     bar.configured = 0;
 }
 
-/* Notifications only: sizes the surface, and removes it when height is 0. */
+/* Dock only: how much of the screen it keeps for itself; set before bar_resize. */
+void bar_reserve(uint32_t pixels) {
+    bar.reserve = pixels;
+    if (bar.layer) zwlr_layer_surface_v1_set_exclusive_zone(bar.layer, pixels);
+}
+
+/* Notifications and dock: sizes the surface, and removes it when height is 0. */
 void bar_resize(uint32_t width, uint32_t height) {
     if (!height) {
         destroy_surface();
@@ -308,7 +420,7 @@ void bar_resize(uint32_t width, uint32_t height) {
     bar.height = height;
     bar.configured = 0; /* draw once the compositor agrees on the size */
     if (!bar.surface) {
-        create_surface(3, width, height);
+        create_surface(bar.mode, width, height);
     } else {
         zwlr_layer_surface_v1_set_size(bar.layer, width, height);
         wl_surface_commit(bar.surface);
@@ -316,7 +428,8 @@ void bar_resize(uint32_t width, uint32_t height) {
 }
 
 /* Creates the surface. mode: 0 the top bar, 1 a centered window that grabs the keyboard,
- * 2 the wallpaper, 3 notifications (no surface until bar_resize). Returns 0 on success. */
+ * 2 the wallpaper, 3 notifications, 4 the dock (3 and 4 have no surface until bar_resize).
+ * Returns 0 on success. */
 int32_t bar_open(uint32_t mode, uint32_t width, uint32_t height) {
     bar.mode = mode;
     bar.width = width;
@@ -333,6 +446,12 @@ int32_t bar_open(uint32_t mode, uint32_t width, uint32_t height) {
     }
     if (mode == 3) {
         if (notify_open()) return 3;
+    } else if (mode == 4) {
+        if (!bar.toplevels) {
+            fprintf(stderr, "the compositor does not list its windows\n");
+            wl_display_disconnect(bar.display);
+            return 4;
+        }
     } else {
         create_surface(mode, width, height);
     }
@@ -365,6 +484,23 @@ uint32_t bar_next(uint32_t *value, uint32_t *extra) {
             bar.dirty = 1;
             return EVENT_SCROLL;
         }
+        if (bar.mode == 4) {
+            if (bar.windows_changed) {
+                bar.windows_changed = 0;
+                bar.dirty = 1;
+                return EVENT_WINDOWS;
+            }
+            if (bar.hover_changed) {
+                bar.hover_changed = 0;
+                *value = bar.hover;
+                return EVENT_HOVER;
+            }
+            if (bar.wake_at && bar_now_ms() >= bar.wake_at) {
+                bar.wake_at = 0;
+                bar.dirty = 1;
+                return EVENT_TICK;
+            }
+        }
         if (bar.mode == 3) {
             uint32_t id, timeout_ms;
             int kind = notify_pop(&id, &timeout_ms);
@@ -392,7 +528,7 @@ uint32_t bar_next(uint32_t *value, uint32_t *extra) {
             if (!begin_frame()) break;
             *value = bar.width;
             *extra = bar.mode == 2 ? bar.height : (uint32_t)(tm.tm_hour * 3600 + tm.tm_min * 60 + tm.tm_sec);
-            if (bar.mode == 3) *extra = bar.height;
+            if (bar.mode >= 3) *extra = bar.height;
             return EVENT_DRAW;
         }
         while (wl_display_prepare_read(bar.display) != 0) wl_display_dispatch_pending(bar.display);

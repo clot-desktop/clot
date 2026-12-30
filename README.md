@@ -49,6 +49,7 @@ Inside a compositor that supports layer shell (KWin, labwc, Sway, Hyprland):
 ```sh
 ./clot              # the bar
 ./clot launcher     # the launcher
+./clot dock         # the task bar
 ./clot power        # the power menu
 ./clot wallpaper    # the wallpaper
 ./clot notify       # notifications (only one daemon can run per session)
@@ -62,7 +63,14 @@ Inside a compositor that supports layer shell (KWin, labwc, Sway, Hyprland):
 terminal = konsole
 files = dolphin
 accent = #dc1f3a
+dock = autohide    # or: always, off
+dock_delay = 600   # milliseconds before it hides
+dock_margin = 8    # pixels above the screen edge
 ```
+
+The dock is the floating task bar at the bottom: click a window to bring it up, click the
+focused one to minimize it. It needs `wlr-foreign-toplevel-management` (labwc, Sway,
+Hyprland; not KWin, and not the experimental compositor yet).
 
 ## Install the session
 
@@ -87,6 +95,7 @@ The session uses a Spanish keyboard layout. Change it in `session/environment`.
 main.blood        bar, the mark and the entry point
 status.blood      network, volume and battery
 notify.blood      notifications
+dock.blood        task bar
 config.blood      config file
 launcher.blood    app launcher and power menu
 wallpaper.blood   wallpaper

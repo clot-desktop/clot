@@ -12,6 +12,11 @@ extern service Bar {
     fn spawn(cmd: [u8]) = "bar_spawn"
     fn spawn_self(arg: [u8]) = "bar_spawn_self"
     fn resize(width: u32, height: u32) = "bar_resize"
+    fn reserve(pixels: u32) = "bar_reserve"
+    fn window_count() -> u32 = "bar_window_count"
+    fn window_name(i: u32, mut out: [u8]) -> u32 = "bar_window_name"
+    fn window_flags(i: u32) -> u32 = "bar_window_flags"
+    fn window_click(i: u32) = "bar_window_click"
     fn now_ms() -> u64 = "bar_now_ms"
     fn wake_at(ms: u64) = "bar_wake_at"
     fn note_text(field: u32, mut out: [u8]) -> u32 = "bar_note_text"
@@ -37,6 +42,8 @@ const EVENT_SCROLL: u32 = 4
 const EVENT_NOTE: u32 = 5
 const EVENT_NOTE_GONE: u32 = 6
 const EVENT_TICK: u32 = 7
+const EVENT_WINDOWS: u32 = 8
+const EVENT_HOVER: u32 = 9
 
 const HEIGHT: u32 = 30
 const PADDING: u32 = 12
@@ -221,6 +228,8 @@ pub fn main() -> u8 {
                 run_wallpaper()
             } else if mode == "notify" {
                 run_notifications(config)
+            } else if mode == "dock" {
+                run_dock(config)
             } else if mode == "terminal" {
                 Bar.spawn(std.bytes.of_str(config.terminal))
                 0
