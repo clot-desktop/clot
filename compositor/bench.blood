@@ -71,7 +71,41 @@ fn measure(mut d: Desktop, what: u32, screen: Screen, clock: u64, name: str) nee
     std.sys.Stdio.eprintln("$name: $each us a frame, ${pixels / ROUNDS} pixels, picture $sum")
 }
 
-fn bench() needs { Sys, std.Unsafe, std.sys.Stdio } {
+/// The same desktop composed by the GPU, waiting for it to finish each frame. The picture
+/// is read back only to compare it.
+fn measure_gpu(mut d: Desktop, what: u32, screen: Screen, onto: Screen, clock: u64, name: str) needs { Sys, std.Unsafe, std.sys.Stdio } {
+    for c in mut d.clients {
+        for sf in mut c.surfaces {
+            sf.shade = 256
+            // Left stretched by the last measure. Stretched pixels are picked differently
+            // by the two ways, so it would not compare.
+            sf.drawn = Area { x: 0, y: 0, width: 0, height: 0 }
+        }
+    }
+    let _ = redraw(mut d, onto, true)
+    Sys.gl_finish()
+    let start = now_us(clock)
+    // What the processor spends handing the work over, apart from the wait.
+    let busy: u64 = 0
+    for n in 0..ROUNDS {
+        change(mut d, what, n)
+        let began = now_us(clock)
+        let _ = redraw(mut d, onto, what == 0)
+        busy += now_us(clock) - began
+        Sys.gl_finish()
+    }
+    let each = (now_us(clock) - start) / ROUNDS
+    let _ = redraw(mut d, onto, true)
+    let whole: Vec<Area> = [Area { x: 0, y: 0, width: screen.width, height: screen.height }]
+    read_back(whole, screen.pixels, screen.width)
+    let check = Sys.malloc((screen.width * screen.height * 4).to_u64())
+    let wrong = differences(d.clients, d.scene, d.skin, screen, check, 2)
+    Sys.free(check)
+    let handed = busy / ROUNDS
+    std.sys.Stdio.eprintln("gpu, $name: $each us a frame, $handed us of them ours, $wrong pixels unlike the CPU's")
+}
+
+fn bench() needs { Sys, Gl, std.Unsafe, std.sys.Stdio } {
     let memory = Sys.malloc((BENCH_WIDTH * BENCH_HEIGHT * 4).to_u64())
     let screen = Screen { pixels: memory, width: BENCH_WIDTH, height: BENCH_HEIGHT }
     let clock = Sys.malloc(16)
@@ -82,6 +116,20 @@ fn bench() needs { Sys, std.Unsafe, std.sys.Stdio } {
     measure(mut d, 3, screen, clock, "dragging a window")
     measure(mut d, 4, screen, clock, "fading a window")
     measure(mut d, 5, screen, clock, "a window on its way")
+
+    if open_gpu().display != 0 {
+        let render = make_renderer()
+        if render.program != 0 {
+            size_target(mut render, BENCH_WIDTH, BENCH_HEIGHT)
+            d.render = render
+            begin_drawing(render, render.framebuffer, BENCH_WIDTH, BENCH_HEIGHT)
+            let onto = Screen { pixels: memory, width: BENCH_WIDTH, height: BENCH_HEIGHT, gpu: render.letters }
+            let names: [str; 6] = ["whole screen", "typing a letter", "a window redraws itself", "dragging a window", "fading a window", "a window on its way"]
+            for what in 0u32..6 { measure_gpu(mut d, what, screen, onto, clock, names[what.to_u64()]) }
+        } else {
+            std.sys.Stdio.eprintln("gpu: its shaders failed")
+        }
+    }
 
     // Taking in what an app drew.
     let source = Sys.malloc(1200 * 800 * 4)

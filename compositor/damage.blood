@@ -254,7 +254,7 @@ fn draw_content(sf: Surface, item: Item, screen: Screen) needs { Sys, std.Unsafe
 }
 
 fn draw_item(clients: Vec<Client>, item: Item, skin: Skin, whole: Screen) needs { Sys, std.Unsafe } {
-    let screen = Screen { pixels: whole.pixels, width: whole.width, height: whole.height, clip: whole.clip, alpha: item.shade }
+    let screen = Screen { pixels: whole.pixels, width: whole.width, height: whole.height, clip: whole.clip, alpha: item.shade, gpu: whole.gpu }
     if item.kind == OUTLINE {
         paint_preview(item.area, skin, screen)
         return
@@ -273,7 +273,7 @@ fn draw_item(clients: Vec<Client>, item: Item, skin: Skin, whole: Screen) needs 
                 paint_frame(sf, item.mask, item.focused, item.hover, skin, screen)
             }
             for piece in rounded_pieces(item.mask, corner, item.round_top, screen.clip) {
-                draw_content(sf, item, Screen { pixels: screen.pixels, width: screen.width, height: screen.height, clip: piece.clip, alpha: screen.alpha * piece.cover / 256 })
+                draw_content(sf, item, Screen { pixels: screen.pixels, width: screen.width, height: screen.height, clip: piece.clip, alpha: screen.alpha * piece.cover / 256, gpu: screen.gpu })
             }
         }
     }
@@ -297,14 +297,14 @@ const SPLITS: u32 = 6
 /// Paints `rect`, starting at the highest thing that hides what is under it there, so that
 /// covered things are not painted at all.
 fn compose_rect(clients: Vec<Client>, scene: Vec<Item>, skin: Skin, whole: Screen, rect: Area, depth: u32) needs { Sys, std.Unsafe } {
-    let screen = Screen { pixels: whole.pixels, width: whole.width, height: whole.height, clip: rect }
+    let screen = Screen { pixels: whole.pixels, width: whole.width, height: whole.height, clip: rect, gpu: whole.gpu }
     if depth < SPLITS {
         let i = scene.len()
         while i > 0 {
             i -= 1
             let cover = overlap(scene[i].cover, rect)
             if is_empty(cover) { continue }
-            let inside = Screen { pixels: whole.pixels, width: whole.width, height: whole.height, clip: cover }
+            let inside = Screen { pixels: whole.pixels, width: whole.width, height: whole.height, clip: cover, gpu: whole.gpu }
             for j in i..scene.len() {
                 if !is_empty(overlap(reach(scene[j]), cover)) { draw_item(clients, scene[j], skin, inside) }
             }
@@ -386,9 +386,10 @@ fn redraw(mut d: Desktop, screen: Screen, all: bool) -> Vec<Area> needs { Sys, s
     } else {
         rects = changes(d.scene, scene, d.clients, bounds)
     }
+    if screen.gpu != 0 { upload_surfaces(mut d) }
     for c in mut d.clients { forget_changes(mut c) }
     for rect in rects {
-        compose(d.clients, scene, d.skin, Screen { pixels: screen.pixels, width: screen.width, height: screen.height, clip: rect })
+        compose(d.clients, scene, d.skin, Screen { pixels: screen.pixels, width: screen.width, height: screen.height, clip: rect, gpu: screen.gpu })
     }
     d.scene = scene
     rects

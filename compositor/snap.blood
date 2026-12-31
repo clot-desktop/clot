@@ -232,7 +232,7 @@ fn animate_preview(mut preview: Preview, clients: Vec<Client>, seat: Seat, now: 
 
 /// A tinted rectangle with a line of the accent around it.
 fn paint_preview(area: Area, skin: Skin, screen: Screen) needs { Sys, std.Unsafe } {
-    let tint = Screen { pixels: screen.pixels, width: screen.width, height: screen.height, clip: screen.clip, alpha: TINT }
+    let tint = Screen { pixels: screen.pixels, width: screen.width, height: screen.height, clip: screen.clip, alpha: TINT, gpu: screen.gpu }
     fill(tint, area, skin.accent)
     fill(screen, Area { x: area.x, y: area.y, width: area.width, height: 2 }, skin.accent)
     fill(screen, Area { x: area.x, y: area.y + less(area.height, 2), width: area.width, height: 2 }, skin.accent)

@@ -190,6 +190,17 @@ which produces an `EVENT_TICK`.
   virtual KWin. `WAYLAND_DEBUG=1` on the app shows whether it sends `create_immed` or
   `wl_shm` pools. `wm --gpu` answers whether the GPU is usable; `CLOT_NO_GPU=1` turns it off.
 
+## Composing on the GPU
+
+- `compositor/render.blood`, unfinished and off unless `CLOT_GPU_DRAW=1`: nested mode only.
+  It draws the same scene as the CPU through `Screen.gpu`; `./wm --bench x` times both and
+  counts the pixels that differ.
+- Alone it is not faster: apps' pictures are still read back and uploaded again, and the
+  processor spends about as long handing quads over as it did painting. The gain needs the
+  screen's own buffers as the target and apps' dmabufs as textures.
+- Rounding differs by up to 4 levels, and stretched frames pick some pixels differently, so
+  the damage check still reports frames of animations.
+
 ## Floating bars
 
 - A layer surface's exclusive zone does not include its margin on that edge: the compositor

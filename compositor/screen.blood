@@ -2,6 +2,10 @@
 namespace wm
 
 struct Surface {
+    /// The GPU's copy of `pixels`, when we compose there, and its size.
+    texture: u32 = 0
+    texture_width: u32 = 0
+    texture_height: u32 = 0
     id: u32
     role: u32 = 0
     xdg: u32 = 0
@@ -117,6 +121,8 @@ struct Screen {
     clip: Area = Area { x: 0, y: 0, width: 65535, height: 65535 }
     /// While something appears or leaves: how solid it is, out of 256.
     alpha: u32 = 256
+    /// Not 0 to draw on the GPU instead of into `pixels`: the picture of the letters.
+    gpu: u32 = 0
 }
 
 /// A rectangle on the screen.
@@ -382,6 +388,16 @@ fn paint_scaled(sf: Surface, from: Area, to: Area, screen: Screen) needs { Sys, 
     let pixels: [u32] = sf.pixels.view_of()
     let skip_clear = sf.role != 0 && sf.see_through
     // Where to read for each column, in 16.16 steps, then row by row.
+    if screen.gpu != 0 {
+        let across = from.width.to_f32() / to.width.to_f32()
+        let down = from.height.to_f32() / to.height.to_f32()
+        // The CPU picks by a pixel's left edge and the GPU by its middle: half a step back,
+        // and a hair on so that whole numbers do not fall short.
+        let left = from.x.to_f32() + (part.x - to.x).to_f32() * across - across * 0.5 + 0.002
+        let top = from.y.to_f32() + (part.y - to.y).to_f32() * down - down * 0.5 + 0.002
+        gpu_surface(screen, sf, part, (left, top, part.width.to_f32() * across, part.height.to_f32() * down), skip_clear)
+        return
+    }
     let step_x = from.width.to_u64() * 65536 / to.width.to_u64()
     let step_y = from.height.to_u64() * 65536 / to.height.to_u64()
     let columns: Vec<u64> = []
@@ -556,12 +572,20 @@ fn set_clear_pixel(screen: Screen, at: u64, pixel: u32) needs { Sys, std.Unsafe 
 fn blend(screen: Screen, x: u32, y: u32, color: u32, cover: u32) needs { Sys, std.Unsafe } {
     let part = visible_part(screen, Area { x: x, y: y, width: 1, height: 1 })
     if part.width == 0 || part.height == 0 || cover == 0 { return }
+    if screen.gpu != 0 {
+        gpu_fill(screen, part, color, cover * screen.alpha / 256)
+        return
+    }
     set_pixel(screen, (part.y * screen.width + part.x).to_u64(), color, cover * screen.alpha / 256)
 }
 
 fn fill(screen: Screen, area: Area, color: u32) needs { Sys, std.Unsafe } {
     let part = visible_part(screen, area)
     if part.width == 0 || part.height == 0 { return }
+    if screen.gpu != 0 {
+        gpu_fill(screen, part, color, screen.alpha)
+        return
+    }
     for y in part.y..(part.y + part.height) {
         let first = (y * screen.width + part.x).to_u64()
         if screen.alpha >= 256 {
@@ -580,6 +604,10 @@ fn paint(sf: Surface, area: Area, from_x: u32, from_y: u32, screen: Screen) need
     // Bars and menus leave fully transparent pixels around what they draw. Windows may use a
     // format with no alpha, so theirs are always copied.
     let skip_clear = sf.role != 0 && sf.see_through
+    if screen.gpu != 0 {
+        gpu_surface(screen, sf, part, ((from_x + part.x - area.x).to_f32(), (from_y + part.y - area.y).to_f32(), part.width.to_f32(), part.height.to_f32()), skip_clear)
+        return
+    }
     let pixels: [u32] = sf.pixels.view_of()
     for y in 0..part.height {
         let row = ((part.y + y) * screen.width + part.x).to_u64()

@@ -1,0 +1,305 @@
+/// Composing on the GPU: the same drawing as on the CPU, with the three things it is made
+/// of (a flat color, part of a surface, a letter) turned into quads. A `Screen` whose `gpu`
+/// is not 0 takes this way, and its picture is a framebuffer instead of memory.
+namespace wm
+
+const GL_ARRAY: u32 = 0x1908
+const GL_BYTE: u32 = 0x1401
+
+// How the fragment shader colors a quad.
+const FLAT: u32 = 0
+/// A surface with no alpha worth reading.
+const SOLID_SURFACE: u32 = 1
+/// A surface whose pixels come already multiplied by their alpha.
+const CLEAR_SURFACE: u32 = 2
+const LETTER: u32 = 3
+
+const VERTEX_SOURCE: str = "#version 300 es
+layout(location = 0) in vec4 a_place;
+layout(location = 1) in vec4 a_source;
+layout(location = 2) in vec4 a_color;
+layout(location = 3) in float a_mode;
+out vec2 v_at;
+flat out vec4 v_color;
+flat out int v_mode;
+void main() {
+    vec2 corner = vec2(float(gl_VertexID & 1), float(gl_VertexID >> 1));
+    gl_Position = vec4(a_place.xy + corner * a_place.zw, 0.0, 1.0);
+    v_at = a_source.xy + corner * a_source.zw;
+    v_color = a_color;
+    v_mode = int(a_mode);
+}"
+
+/// Surfaces are blue first in memory, so their colors are swapped back here.
+const FRAGMENT_SOURCE: str = "#version 300 es
+precision highp float;
+uniform sampler2D u_picture;
+in vec2 v_at;
+flat in vec4 v_color;
+flat in int v_mode;
+out vec4 color;
+void main() {
+    if (v_mode == 0) color = v_color;
+    else if (v_mode == 1) color = vec4(texture(u_picture, v_at).bgr, 1.0) * v_color.a;
+    else if (v_mode == 2) color = texture(u_picture, v_at).bgra * v_color.a;
+    else color = v_color * texture(u_picture, v_at).r;
+}"
+
+/// The letters the font has, in the order they sit in their picture.
+const EXTRA_LETTERS: str = "áéíóúüñÁÉÍÓÚÑ¿¡–—·•…"
+/// Drawn instead of a letter the font lacks.
+const UNKNOWN_LETTER: u32 = 63
+/// Printable ASCII is 95 letters; the extra ones follow.
+const PLAIN_LETTERS: u32 = 95
+/// Width of one letter's place in the picture of them all.
+const CELL: u32 = 16
+const LETTER_PLACES: u32 = 128
+
+/// What composing on the GPU needs. `program` is 0 when it cannot be done.
+@derive(Copy)
+struct Renderer {
+    program: u32 = 0
+    letters: u32 = 0
+    framebuffer: u32 = 0
+    target: u32 = 0
+    width: u32 = 0
+    height: u32 = 0
+}
+
+/// A copy of `text` that C can read, with its closing zero.
+fn c_text(text: str) -> u64 needs { Sys, std.Unsafe } {
+    let room = Sys.malloc(text.len() + 1)
+    let bytes = std.ffi.MutPtr.from_raw<u8>(room)
+    for i in 0..text.len() { bytes.write_at(i, text.byte(i)) }
+    bytes.write_at(text.len(), 0)
+    room
+}
+
+/// A compiled shader, or 0.
+fn compiled(kind: u32, source: str) -> u32 needs { Sys, std.Unsafe } {
+    let shader = Sys.gl_create_shader(kind)
+    let text = c_text(source)
+    let list = Sys.malloc(8)
+    std.ffi.MutPtr.from_raw<u64>(list).write_at(0, text)
+    Sys.gl_shader_source(shader, 1, list, 0)
+    Sys.gl_compile_shader(shader)
+    let done: u32 = 0
+    // GL_COMPILE_STATUS
+    Sys.gl_shader_answer(shader, 0x8B81, mut done)
+    if done == 0 { 0 } else { shader }
+}
+
+fn linked() -> u32 needs { Sys, std.Unsafe } {
+    let vertex = compiled(0x8B31, VERTEX_SOURCE)
+    let fragment = compiled(0x8B30, FRAGMENT_SOURCE)
+    if vertex == 0 || fragment == 0 { return 0 }
+    let program = Sys.gl_create_program()
+    Sys.gl_attach_shader(program, vertex)
+    Sys.gl_attach_shader(program, fragment)
+    Sys.gl_link_program(program)
+    let done: u32 = 0
+    // GL_LINK_STATUS
+    Sys.gl_program_answer(program, 0x8B82, mut done)
+    if done == 0 { 0 } else { program }
+}
+
+/// A new texture read pixel by pixel, never smoothed between them.
+fn new_texture() -> u32 needs { Sys } {
+    let texture: u32 = 0
+    Sys.gl_new_textures(1, mut texture)
+    Sys.gl_bind_texture(GL_TEXTURE_2D, texture)
+    // Nearest, and no repeating past the edges.
+    Sys.gl_texture_parameter(GL_TEXTURE_2D, 0x2800, 0x2600)
+    Sys.gl_texture_parameter(GL_TEXTURE_2D, 0x2801, 0x2600)
+    Sys.gl_texture_parameter(GL_TEXTURE_2D, 0x2802, 0x812F)
+    Sys.gl_texture_parameter(GL_TEXTURE_2D, 0x2803, 0x812F)
+    texture
+}
+
+fn letter_code(slot: u32) -> u32 {
+    if slot < PLAIN_LETTERS { return 32 + slot }
+    let at = PLAIN_LETTERS
+    for c in EXTRA_LETTERS.chars() {
+        if at == slot { return c }
+        at += 1
+    }
+    UNKNOWN_LETTER
+}
+
+/// Where a letter sits in the picture of them all. One the font lacks is a `?`.
+fn letter_slot(c: u32) -> u32 {
+    if c >= 32 && c < 127 { return c - 32 }
+    let at = PLAIN_LETTERS
+    for extra in EXTRA_LETTERS.chars() {
+        if extra == c { return at }
+        at += 1
+    }
+    UNKNOWN_LETTER - 32
+}
+
+/// Every letter side by side, one byte of coverage a pixel.
+fn letter_picture() -> u32 needs { Sys, std.Unsafe } {
+    let wide = (LETTER_PLACES * CELL).to_u64()
+    let size = wide * LINE.to_u64()
+    let room = Sys.malloc(size)
+    let _ = Sys.set_words(room, 0, size / 4)
+    let bytes = std.ffi.MutPtr.from_raw<u8>(room)
+    for slot in 0u32..LETTER_PLACES {
+        let shape = shape_of(letter_code(slot))
+        let width = min(byte_at(shape, 0), CELL)
+        for row in 0..LINE {
+            for col in 0..width {
+                let cover = byte_at(shape, 2 + (row * byte_at(shape, 0) + col).to_u64() * 2)
+                bytes.write_at(row.to_u64() * wide + (slot * CELL + col).to_u64(), cover.to_u8())
+            }
+        }
+    }
+    let texture = new_texture()
+    // GL_UNPACK_ROW_LENGTH and GL_UNPACK_ALIGNMENT
+    Sys.gl_pixel_store(0x0CF2, 0)
+    Sys.gl_pixel_store(0x0CF5, 1)
+    // GL_R8 and GL_RED
+    Sys.gl_texture_image(GL_TEXTURE_2D, 0, 0x8229, wide.to_i32(), LINE.to_i32(), 0, 0x1903, GL_BYTE, room)
+    Sys.gl_pixel_store(0x0CF5, 4)
+    Sys.free(room)
+    texture
+}
+
+/// An empty renderer if the shaders will not build. The GPU's context must be current.
+fn make_renderer() -> Renderer needs { Sys, std.Unsafe } {
+    let program = linked()
+    if program == 0 { return Renderer {} }
+    let framebuffer: u32 = 0
+    Sys.gl_new_framebuffers(1, mut framebuffer)
+    Renderer { program: program, letters: letter_picture(), framebuffer: framebuffer }
+}
+
+/// Makes our own picture of that size the place to draw in.
+fn size_target(mut r: Renderer, width: u32, height: u32) needs { Sys } {
+    if r.width == width && r.height == height { return }
+    if r.target != 0 {
+        let old = r.target
+        Sys.gl_delete_textures(1, mut old)
+    }
+    r.target = new_texture()
+    // GL_RGBA8 and GL_RGBA
+    Sys.gl_texture_image(GL_TEXTURE_2D, 0, 0x8058, width.to_i32(), height.to_i32(), 0, GL_ARRAY, GL_BYTE, 0)
+    Sys.gl_bind_framebuffer(GL_FRAMEBUFFER, r.framebuffer)
+    // GL_COLOR_ATTACHMENT0
+    Sys.gl_attach(GL_FRAMEBUFFER, 0x8CE0, GL_TEXTURE_2D, r.target, 0)
+    r.width = width
+    r.height = height
+}
+
+/// Everything a frame needs set: reading apps' buffers changes some of it in between.
+fn begin_drawing(r: Renderer, framebuffer: u32, width: u32, height: u32) needs { Sys } {
+    Sys.gl_bind_framebuffer(GL_FRAMEBUFFER, framebuffer)
+    Sys.gl_viewport(0, 0, width.to_i32(), height.to_i32())
+    Sys.gl_use_program(r.program)
+    // GL_BLEND, with colors already multiplied: GL_ONE and GL_ONE_MINUS_SRC_ALPHA.
+    Sys.gl_enable(0x0BE2)
+    Sys.gl_blend(1, 0x0303)
+}
+
+/// One rectangle of the screen. Row 0 is the first in memory, so nothing is flipped.
+fn quad(screen: Screen, part: Area, source: (f32, f32, f32, f32), color: u32, alpha: u32, mode: u32) needs { Sys } {
+    let wide = 2.0f32 / screen.width.to_f32()
+    let tall = 2.0f32 / screen.height.to_f32()
+    Sys.gl_attribute(0, part.x.to_f32() * wide - 1.0, part.y.to_f32() * tall - 1.0, part.width.to_f32() * wide, part.height.to_f32() * tall)
+    Sys.gl_attribute(1, source.0, source.1, source.2, source.3)
+    let a = min(alpha, 256).to_f32() / 256.0
+    Sys.gl_attribute(2, (color / 65536 % 256).to_f32() / 255.0 * a, (color / 256 % 256).to_f32() / 255.0 * a, (color % 256).to_f32() / 255.0 * a, a)
+    Sys.gl_attribute(3, mode.to_f32(), 0.0, 0.0, 0.0)
+    // GL_TRIANGLE_STRIP
+    Sys.gl_draw(5, 0, 4)
+}
+
+/// `color` over `part`, which is on the screen.
+fn gpu_fill(screen: Screen, part: Area, color: u32, alpha: u32) needs { Sys } {
+    quad(screen, part, (0.0, 0.0, 0.0, 0.0), color, alpha, FLAT)
+}
+
+/// The part of a surface from (`from_x`, `from_y`), `from_width` by `from_height`, over `part`.
+fn gpu_surface(screen: Screen, sf: Surface, part: Area, from: (f32, f32, f32, f32), skip_clear: bool) needs { Sys } {
+    if sf.texture == 0 || sf.texture_width == 0 || sf.texture_height == 0 { return }
+    Sys.gl_bind_texture(GL_TEXTURE_2D, sf.texture)
+    let wide = sf.texture_width.to_f32()
+    let tall = sf.texture_height.to_f32()
+    let source = (from.0 / wide, from.1 / tall, from.2 / wide, from.3 / tall)
+    quad(screen, part, source, 0, screen.alpha, if skip_clear { CLEAR_SURFACE } else { SOLID_SURFACE })
+}
+
+/// A letter with its top left corner at (`x`, `y`). `screen.gpu` is the picture of them.
+fn gpu_letter(screen: Screen, x: u32, y: u32, c: u32, width: u32, color: u32) needs { Sys } {
+    let part = visible_part(screen, Area { x: x, y: y, width: width, height: LINE })
+    if part.width == 0 || part.height == 0 { return }
+    Sys.gl_bind_texture(GL_TEXTURE_2D, screen.gpu)
+    let wide = (LETTER_PLACES * CELL).to_f32()
+    let tall = LINE.to_f32()
+    let left = (letter_slot(c) * CELL + part.x - x).to_f32()
+    let source = (left / wide, (part.y - y).to_f32() / tall, part.width.to_f32() / wide, part.height.to_f32() / tall)
+    quad(screen, part, source, color, screen.alpha, LETTER)
+}
+
+/// Gives the surface's texture what changed in our copy of its pixels.
+fn upload_surface(mut sf: Surface) needs { Sys, std.Unsafe } {
+    if sf.width == 0 || sf.height == 0 || sf.pixels.len() != (sf.width * sf.height).to_u64() { return }
+    let whole = sf.texture == 0 || sf.texture_width != sf.width || sf.texture_height != sf.height
+    if !whole && is_empty(sf.changed) { return }
+    let pixels = Sys.address_of(mut sf.pixels.view_of_mut(), 0)
+    if sf.texture == 0 { sf.texture = new_texture() } else { Sys.gl_bind_texture(GL_TEXTURE_2D, sf.texture) }
+    // GL_UNPACK_ROW_LENGTH
+    Sys.gl_pixel_store(0x0CF2, sf.width.to_i32())
+    if whole {
+        Sys.gl_texture_image(GL_TEXTURE_2D, 0, 0x8058, sf.width.to_i32(), sf.height.to_i32(), 0, GL_ARRAY, GL_BYTE, pixels)
+        sf.texture_width = sf.width
+        sf.texture_height = sf.height
+    } else {
+        let part = overlap(sf.changed, Area { x: 0, y: 0, width: sf.width, height: sf.height })
+        if is_empty(part) { return }
+        let from = pixels + (part.y * sf.width + part.x).to_u64() * 4
+        Sys.gl_texture_part(GL_TEXTURE_2D, 0, part.x.to_i32(), part.y.to_i32(), part.width.to_i32(), part.height.to_i32(), GL_ARRAY, GL_BYTE, from)
+    }
+    Sys.gl_pixel_store(0x0CF2, 0)
+}
+
+/// Brings every texture up to date and drops those of surfaces that are gone.
+fn upload_surfaces(mut d: Desktop) needs { Sys, std.Unsafe } {
+    let kept: Vec<u32> = []
+    for c in mut d.clients {
+        for sf in mut c.surfaces {
+            upload_surface(mut sf)
+            if sf.texture != 0 { kept.push(sf.texture) }
+        }
+    }
+    for old in d.textures {
+        let used = false
+        for name in kept {
+            if name == old { used = true }
+        }
+        if !used {
+            let gone = old
+            Sys.gl_delete_textures(1, mut gone)
+        }
+    }
+    d.textures = kept
+}
+
+/// Copies those parts of the framebuffer being drawn into memory laid out like the screen.
+fn read_back(rects: Vec<Area>, to: u64, width: u32) needs { Sys } {
+    // GL_PACK_ROW_LENGTH
+    Sys.gl_pixel_store(0x0D02, width.to_i32())
+    for r in rects {
+        // GL_BGRA_EXT: the order we compose in.
+        Sys.gl_read_pixels(r.x.to_i32(), r.y.to_i32(), r.width.to_i32(), r.height.to_i32(), 0x80E1, GL_BYTE, to + (r.y * width + r.x).to_u64() * 4)
+    }
+    Sys.gl_pixel_store(0x0D02, 0)
+}
+
+test "every letter of the font has its own place" {
+    for slot in 0u32..PLAIN_LETTERS { assert letter_slot(letter_code(slot)) == slot }
+    let accent: u32 = 'é'
+    let foreign: u32 = '漢'
+    assert letter_slot(accent) == PLAIN_LETTERS + 1
+    assert letter_slot(foreign) == letter_slot(UNKNOWN_LETTER)
+}

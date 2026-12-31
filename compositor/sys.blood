@@ -29,6 +29,35 @@ extern service Sys {
     // gets the length as its byte and hands back the address. Good until the vector grows.
     fn address_of(mut words: [u32], none: u64) -> u64 = "memset"
     fn length(text: u64) -> u64 = "strlen"
+    fn free(address: u64) = "free"
+    // Drawing on the GPU (render.blood). Here and not in `Gl` so that whatever draws on the
+    // CPU can turn to it without asking for anything more.
+    fn gl_create_shader(kind: u32) -> u32 = "glCreateShader"
+    fn gl_shader_source(shader: u32, count: i32, strings: u64, lengths: u64) = "glShaderSource"
+    fn gl_compile_shader(shader: u32) = "glCompileShader"
+    fn gl_shader_answer(shader: u32, name: u32, mut answer: u32) = "glGetShaderiv"
+    fn gl_create_program() -> u32 = "glCreateProgram"
+    fn gl_attach_shader(program: u32, shader: u32) = "glAttachShader"
+    fn gl_link_program(program: u32) = "glLinkProgram"
+    fn gl_program_answer(program: u32, name: u32, mut answer: u32) = "glGetProgramiv"
+    fn gl_use_program(program: u32) = "glUseProgram"
+    fn gl_attribute(index: u32, x: f32, y: f32, z: f32, w: f32) = "glVertexAttrib4f"
+    fn gl_draw(mode: u32, first: i32, count: i32) = "glDrawArrays"
+    fn gl_viewport(x: i32, y: i32, width: i32, height: i32) = "glViewport"
+    fn gl_enable(what: u32) = "glEnable"
+    fn gl_blend(source: u32, destination: u32) = "glBlendFunc"
+    fn gl_new_textures(n: i32, mut name: u32) = "glGenTextures"
+    fn gl_delete_textures(n: i32, mut name: u32) = "glDeleteTextures"
+    fn gl_bind_texture(target: u32, name: u32) = "glBindTexture"
+    fn gl_texture_parameter(target: u32, name: u32, value: i32) = "glTexParameteri"
+    fn gl_texture_image(target: u32, level: i32, inside: i32, width: i32, height: i32, border: i32, format: u32, kind: u32, pixels: u64) = "glTexImage2D"
+    fn gl_texture_part(target: u32, level: i32, x: i32, y: i32, width: i32, height: i32, format: u32, kind: u32, pixels: u64) = "glTexSubImage2D"
+    fn gl_new_framebuffers(n: i32, mut name: u32) = "glGenFramebuffers"
+    fn gl_bind_framebuffer(target: u32, name: u32) = "glBindFramebuffer"
+    fn gl_attach(target: u32, attachment: u32, texture_target: u32, texture: u32, level: i32) = "glFramebufferTexture2D"
+    fn gl_pixel_store(name: u32, value: i32) = "glPixelStorei"
+    fn gl_read_pixels(x: i32, y: i32, width: i32, height: i32, format: u32, kind: u32, to: u64) = "glReadPixels"
+    fn gl_finish() = "glFinish"
 }
 
 // libsystemd's sd-bus, to talk to logind. The C functions take variable arguments; each is

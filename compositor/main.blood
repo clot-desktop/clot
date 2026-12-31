@@ -159,6 +159,9 @@ struct Desktop {
     /// How windows are framed, and when the theme was last read.
     skin: Skin = Skin {}
     skin_read: u64 = 0
+    /// Composing on the GPU, if we do, and the surface textures it holds.
+    render: Renderer = Renderer {}
+    textures: Vec<u32> = []
     gpu: Gpu = Gpu {}
     preview: Preview = Preview {}
 }
@@ -283,6 +286,10 @@ fn serve(host_path: str, path: str, screenshot: str, click: str, debug: bool) ne
     // The last frame, kept so that only what changes is drawn again. Room for the biggest
     // screen; pages that are never touched cost nothing.
     let canvas = Sys.malloc(3840 * 2160 * 4)
+    if d.gpu.display != 0 && std.sys.Env.var("CLOT_GPU_DRAW").is_some() {
+        d.render = make_renderer()
+        std.sys.Stdio.eprintln(if d.render.program != 0 { "gpu: composing on it too" } else { "gpu: its shaders failed, composing on the CPU" })
+    }
     let check = if debug { Sys.malloc(3840 * 2160 * 4) } else { 0 }
     let drawn: (u32, u32) = (0, 0)
     let gesture: u64 = 0
@@ -310,7 +317,9 @@ fn serve(host_path: str, path: str, screenshot: str, click: str, debug: bool) ne
         }
         if changed && free_buffer(host) is .Some(i) {
             let screen = Screen { pixels: canvas, width: host.width, height: host.height }
-            let rects = redraw(mut d, screen, drawn.0 != host.width || drawn.1 != host.height)
+            let onto = on_gpu(mut d, screen)
+            let rects = redraw(mut d, onto, drawn.0 != host.width || drawn.1 != host.height)
+            if onto.gpu != 0 { read_back(rects, canvas, host.width) }
             drawn = (host.width, host.height)
             changed = false
             if !rects.is_empty() {
@@ -319,7 +328,9 @@ fn serve(host_path: str, path: str, screenshot: str, click: str, debug: bool) ne
                 frames += 1
                 if debug {
                     std.sys.Stdio.eprintln("frame $frames in buffer $i: ${rects.len()} parts, ${covered(rects)} pixels")
-                    let wrong = differences(d.clients, d.scene, d.skin, screen, check)
+                    // The GPU rounds its blending a little differently.
+                    let slack: u32 = if onto.gpu != 0 { 4 } else { 0 }
+                    let wrong = differences(d.clients, d.scene, d.skin, screen, check, slack)
                     if wrong > 0 { std.sys.Stdio.eprintln("damage check: $wrong pixels differ from a full redraw") }
                 }
                 if !screenshot.is_empty() { save(screen, screenshot)? }
@@ -366,13 +377,35 @@ fn covered(rects: Vec<Area>) -> u64 {
     total
 }
 
+/// Where the next frame is drawn: `screen` itself, or the GPU's picture of its size.
+fn on_gpu(mut d: Desktop, screen: Screen) -> Screen needs { Sys } {
+    if d.render.program == 0 { return screen }
+    let render = d.render
+    size_target(mut render, screen.width, screen.height)
+    d.render = render
+    begin_drawing(render, render.framebuffer, screen.width, screen.height)
+    Screen { pixels: screen.pixels, width: screen.width, height: screen.height, gpu: render.letters }
+}
+
+/// Whether two pixels differ by more than `slack` in some color.
+fn apart(a: u32, b: u32, slack: u32) -> bool {
+    for shift in [1u32, 256, 65536] {
+        let x = a / shift % 256
+        let y = b / shift % 256
+        if (if x > y { x - y } else { y - x }) > slack { return true }
+    }
+    false
+}
+
 /// Composes everything into `check` and counts where the partial redraws drifted from it.
-fn differences(clients: Vec<Client>, scene: Vec<Item>, skin: Skin, screen: Screen, check: u64) -> u64 needs { Sys, std.Unsafe } {
+fn differences(clients: Vec<Client>, scene: Vec<Item>, skin: Skin, screen: Screen, check: u64, slack: u32) -> u64 needs { Sys, std.Unsafe } {
     let bounds = Area { x: 0, y: 0, width: screen.width, height: screen.height }
     compose(clients, scene, skin, Screen { pixels: check, width: screen.width, height: screen.height, clip: bounds })
     let wrong: u64 = 0
     for i in 0..(screen.width * screen.height).to_u64() {
-        if read_word(check, i) != read_word(screen.pixels, i) { wrong += 1 }
+        let cpu = read_word(check, i)
+        let shown = read_word(screen.pixels, i)
+        if cpu != shown && apart(cpu, shown, slack) { wrong += 1 }
     }
     wrong
 }
