@@ -200,9 +200,13 @@ which produces an `EVENT_TICK`.
 - A window on its way is painted stretched: `Surface.drawn` says where this frame, and its
   sub-surfaces are scaled with it (Firefox draws everything on one). Clicks use the final
   place. To screenshot a movement, make `TRAVEL_MS` huge for one build.
-- `compositor/font.blood` is Noto Sans (SIL OFL) pre-rendered to coverage values by a small
-  pangocairo program, so the compositor needs no font library. Characters are `u32` there:
+- `compositor/font.blood` is IBM Plex Mono (SIL OFL) pre-rendered to coverage values by
+  `compositor/font.py`, so the compositor needs no font library. Characters are `u32` there:
   `char` is not a type.
+- Round corners are painted by drawing the same content several times, through the pieces
+  `rounded_pieces` gives: whole rows at full strength and single pixels of the curve at
+  less. It works for copies, fills and stretched drawing alike. An item that is cut has a
+  `mask`, its sub-surfaces too, and it only hides what `solid_part` of the mask covers.
 - Animations live in `compositor/animate.blood`. A surface's `shade` must be in its damage
   `Item`, and its `area` must be where it is drawn that frame, which `entry_of` may move.
 - To capture a panel arriving, make `ANIMATION_MS` huge for one build. A notification lasts

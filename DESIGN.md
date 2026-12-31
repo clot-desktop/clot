@@ -4,7 +4,8 @@ A near-black desktop with one red, set in a monospace face. It belongs to the sa
 [Blood](https://blood-lang.org) but has a mark of its own: never use Blood's drop or wordmark.
 
 This is the target. So far the bar, dock, menus, panels, notifications, wallpaper and most of
-the motion follow `sello`; window frames and themes do not yet.
+the motion follow `sello`, and so do window frames. Themes, sliders and the settings
+pages are still to come.
 
 ## One mark, two themes
 

@@ -33,6 +33,10 @@ struct Item {
     source: Area = Area { x: 0, y: 0, width: 0, height: 0 }
     /// The title bar button under the pointer.
     hover: u32 = 0
+    /// The window area whose corners it is cut to; empty for what has square ones.
+    mask: Area = Area { x: 0, y: 0, width: 0, height: 0 }
+    /// Whether the top corners of `mask` are cut too: there is no title bar of ours above.
+    round_top: bool = false
     /// Where it hides whatever is under it.
     cover: Area = Area { x: 0, y: 0, width: 0, height: 0 }
 }
@@ -169,7 +173,7 @@ fn scene_of(clients: Vec<Client>, focused: Target) -> Vec<Item> {
                 let frame = Area { x: less(shown.x, BORDER), y: less(shown.y, title + BORDER), width: shown.width + BORDER * 2, height: shown.height + title + BORDER * 2 }
                 let left = sf.x.to_i32() - sf.geometry_x.to_i32()
                 let top = sf.y.to_i32() - sf.geometry_y.to_i32()
-                items.push(Item { client: c.id, surface: sf.id, kind: WINDOW_ITEM, area: frame, left: left, top: top, focused: focused == window, filled: sf.sent_states >= 2, title: fingerprint(sf.title), shade: sf.shade })
+                items.push(Item { client: c.id, surface: sf.id, kind: WINDOW_ITEM, area: frame, left: left, top: top, focused: focused == window, filled: sf.sent_states >= 2, title: fingerprint(sf.title), shade: sf.shade, mask: shown, round_top: !sf.decorated })
                 let first = items.len()
                 if sf.drawn.width == 0 {
                     add_children(mut items, c, sf.id, left, top, shown)
@@ -179,8 +183,12 @@ fn scene_of(clients: Vec<Client>, focused: Target) -> Vec<Item> {
                         add_scaled_children(mut items, c, sf.id, -(sf.geometry_x.to_i32()), -(sf.geometry_y.to_i32()), view, shown)
                     }
                 }
-                // What sits on a window comes and goes with it.
-                for i in first..items.len() { items[i].shade = sf.shade }
+                // What sits on a window comes and goes with it, and keeps to its corners.
+                for i in first..items.len() {
+                    items[i].shade = sf.shade
+                    items[i].mask = shown
+                    items[i].round_top = !sf.decorated
+                }
             }
         }
     }
@@ -215,18 +223,33 @@ fn reach(item: Item) -> Area {
 /// Only what is fully there hides anything.
 fn cover_of(clients: Vec<Client>, item: Item) -> Area {
     if item.shade < 256 { return nothing() }
+    let solid = solid_part(item.mask, INNER_CORNER, item.round_top)
     for c in clients {
         if c.id != item.client { continue }
         for sf in c.surfaces {
             if sf.id != item.surface { continue }
-            // The app's area always gets painted whole, its frame does not.
-            if item.kind == WINDOW_ITEM { return drawn_area(sf) }
+            // The app's area always gets painted whole, its frame and corners do not.
+            if item.kind == WINDOW_ITEM { return solid }
             if item.source.width != 0 { return nothing() }
             if item.kind == MENU { return hides(sf, item.area, sf.geometry_x, sf.geometry_y) }
-            return hides(sf, item.area, (item.area.x.to_i32() - item.left).to_u32(), (item.area.y.to_i32() - item.top).to_u32())
+            let found = hides(sf, item.area, (item.area.x.to_i32() - item.left).to_u32(), (item.area.y.to_i32() - item.top).to_u32())
+            return if is_empty(item.mask) { found } else { overlap(found, solid) }
         }
     }
     nothing()
+}
+
+/// The pixels of an item, through whatever `screen` lets by.
+fn draw_content(sf: Surface, item: Item, screen: Screen) needs { Sys, std.Unsafe } {
+    if item.kind == WINDOW_ITEM {
+        paint_content(sf, screen)
+    } else if item.source.width != 0 {
+        paint_scaled(sf, item.source, item.area, screen)
+    } else {
+        let from_x = (item.area.x.to_i32() - item.left).to_u32()
+        let from_y = (item.area.y.to_i32() - item.top).to_u32()
+        paint(sf, item.area, from_x, from_y, screen)
+    }
 }
 
 fn draw_item(clients: Vec<Client>, item: Item, whole: Screen) needs { Sys, std.Unsafe } {
@@ -239,14 +262,16 @@ fn draw_item(clients: Vec<Client>, item: Item, whole: Screen) needs { Sys, std.U
         if c.id != item.client { continue }
         for sf in c.surfaces {
             if sf.id != item.surface { continue }
-            if item.kind == WINDOW_ITEM {
-                paint_window(sf, item.focused, item.hover, screen)
-            } else if item.source.width != 0 {
-                paint_scaled(sf, item.source, item.area, screen)
-            } else {
-                let from_x = (item.area.x.to_i32() - item.left).to_u32()
-                let from_y = (item.area.y.to_i32() - item.top).to_u32()
-                paint(sf, item.area, from_x, from_y, screen)
+            if is_empty(item.mask) {
+                draw_content(sf, item, screen)
+                continue
+            }
+            // Most redraws are inside the app's area: the frame and title are not touched then.
+            if item.kind == WINDOW_ITEM && !contains(solid_part(item.mask, INNER_CORNER, item.round_top), screen.clip) {
+                paint_frame(sf, item.mask, item.focused, item.hover, screen)
+            }
+            for piece in rounded_pieces(item.mask, INNER_CORNER, item.round_top, screen.clip) {
+                draw_content(sf, item, Screen { pixels: screen.pixels, width: screen.width, height: screen.height, clip: piece.clip, alpha: screen.alpha * piece.cover / 256 })
             }
         }
     }
@@ -303,7 +328,7 @@ fn compose(clients: Vec<Client>, scene: Vec<Item>, screen: Screen) needs { Sys, 
 
 /// Painted the same way at the same place. What it shows is told apart by its damage.
 fn same_item(a: Item, b: Item) -> bool {
-    a.client == b.client && a.surface == b.surface && a.kind == b.kind && a.area.x == b.area.x && a.area.y == b.area.y && a.area.width == b.area.width && a.area.height == b.area.height && a.left == b.left && a.top == b.top && a.focused == b.focused && a.filled == b.filled && a.title == b.title && a.shade == b.shade && a.hover == b.hover && a.source.x == b.source.x && a.source.y == b.source.y && a.source.width == b.source.width && a.source.height == b.source.height
+    a.client == b.client && a.surface == b.surface && a.kind == b.kind && a.area.x == b.area.x && a.area.y == b.area.y && a.area.width == b.area.width && a.area.height == b.area.height && a.left == b.left && a.top == b.top && a.focused == b.focused && a.filled == b.filled && a.title == b.title && a.shade == b.shade && a.hover == b.hover && a.round_top == b.round_top && a.mask.x == b.mask.x && a.mask.y == b.mask.y && a.mask.width == b.mask.width && a.mask.height == b.mask.height && a.source.x == b.source.x && a.source.y == b.source.y && a.source.width == b.source.width && a.source.height == b.source.height
 }
 
 /// What the app drew into a surface since the last frame, on the screen.

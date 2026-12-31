@@ -1,18 +1,24 @@
-/// Title bars: the window's name and its buttons, smoothed and with round corners.
+/// Title bars: the window's name and its buttons, smoothed. And round corners for anything.
 namespace wm
 
 const TITLE: u32 = 32
 const BUTTON_WIDTH: u32 = 28
 const BAR_COLOR: u32 = 0x202024
-const BAR_IDLE: u32 = 0x161618
-const BUTTON_COLOR: u32 = 0x3a3a40
-const BUTTON_IDLE: u32 = 0x29292d
+const BAR_IDLE: u32 = 0x17171a
+/// Between a title bar and what is under it.
+const BAR_RULE: u32 = 0x2a2a30
+const BUTTON_COLOR: u32 = 0x2c2c32
+const BUTTON_IDLE: u32 = 0x25252a
 /// Under the pointer.
 const BUTTON_HOVER: u32 = 0x5a5a64
 const CLOSE_HOVER: u32 = 0xff4258
-const CORNER: u32 = 10
+const CORNER: u32 = 12
+/// Inside the frame's border.
+const INNER_CORNER: u32 = CORNER - BORDER
+/// Between the last button and the edge of the window.
+const BUTTONS_END: u32 = 4
 const TEXT: u32 = 0xf2f2f2
-const DIM_TEXT: u32 = 0x76767c
+const DIM_TEXT: u32 = 0x8a8a8a
 
 /// What is under a point of a title bar.
 const BAR: u32 = 1
@@ -75,16 +81,63 @@ fn inside_corner(col: u32, row: u32, r: u32) -> u32 {
     inside
 }
 
-/// A rectangle with its two top corners rounded.
-fn fill_rounded(screen: Screen, area: Area, r: u32, color: u32) needs { Sys, std.Unsafe } {
-    fill(screen, Area { x: area.x, y: area.y + r, width: area.width, height: less(area.height, r) }, color)
-    fill(screen, Area { x: area.x + r, y: area.y, width: less(area.width, r * 2), height: r }, color)
-    for row in 0..r {
-        for col in 0..r {
-            let cover = inside_corner(col, row, r)
-            blend(screen, area.x + col, area.y + row, color, cover)
-            blend(screen, area.x + area.width - 1 - col, area.y + row, color, cover)
+/// A part of something with round corners: where it may be painted and how solid it is
+/// there, out of 256.
+@derive(Copy)
+struct Piece { clip: Area, cover: u32 }
+
+/// `area` without its corners of radius `radius`: what is between the rows that have them.
+fn solid_part(area: Area, radius: u32, round_top: bool) -> Area {
+    let top: u32 = if round_top { radius } else { 0 }
+    Area { x: area.x, y: area.y + top, width: area.width, height: less(area.height, top + radius) }
+}
+
+fn add_piece(mut pieces: Vec<Piece>, clip: Area, x: u32, y: u32, width: u32, height: u32, cover: u32) {
+    let part = overlap(clip, Area { x: x, y: y, width: width, height: height })
+    if !is_empty(part) && cover > 0 { pieces.push(Piece { clip: part, cover: cover }) }
+}
+
+/// The rectangles, none over another, that make `area` with round corners inside `clip`.
+/// Painting it once through each smooths the curves over whatever was there. The top
+/// corners are only cut when asked.
+fn rounded_pieces(area: Area, radius: u32, round_top: bool, clip: Area) -> Vec<Piece> {
+    let pieces: Vec<Piece> = []
+    let r = min(radius, min(area.width, area.height) / 2)
+    let middle = solid_part(area, r, round_top)
+    add_piece(mut pieces, clip, middle.x, middle.y, middle.width, middle.height, 256)
+    let right = area.x + area.width
+    let sides: [u32; 2] = [0, 1]
+    for side in sides {
+        // 0 is the bottom, 1 the top.
+        if side == 1 && !round_top {
+            continue
         }
+        let band = Area { x: area.x, y: if side == 1 { area.y } else { area.y + area.height - r }, width: area.width, height: r }
+        if is_empty(overlap(clip, band)) { continue }
+        add_piece(mut pieces, clip, area.x + r, band.y, less(area.width, r * 2), r, 256)
+        for row in 0..r {
+            let y = if side == 1 { area.y + row } else { area.y + area.height - 1 - row }
+            // The pixels of the curve one by one, and the rest of the row at once.
+            let col: u32 = 0
+            while col < r {
+                let cover = inside_corner(col, row, r)
+                if cover == 256 { break }
+                add_piece(mut pieces, clip, area.x + col, y, 1, 1, cover)
+                add_piece(mut pieces, clip, right - 1 - col, y, 1, 1, cover)
+                col += 1
+            }
+            add_piece(mut pieces, clip, area.x + col, y, r - col, 1, 256)
+            add_piece(mut pieces, clip, right - r, y, r - col, 1, 256)
+        }
+    }
+    pieces
+}
+
+/// `color` over the part of `area` with round corners that is inside `within`.
+fn fill_rounded(screen: Screen, area: Area, radius: u32, round_top: bool, within: Area, color: u32) needs { Sys, std.Unsafe } {
+    for piece in rounded_pieces(area, radius, round_top, overlap(screen.clip, within)) {
+        let through = Screen { pixels: screen.pixels, width: screen.width, height: screen.height, clip: piece.clip, alpha: screen.alpha * piece.cover / 256 }
+        fill(through, area, color)
     }
 }
 
@@ -111,13 +164,8 @@ fn draw_title(sf: Surface, area: Area, focused: bool, hover: u32, screen: Screen
     let width = area.width
     let top = less(area.y, TITLE)
     let color = if focused { TEXT } else { DIM_TEXT }
-    let buttons = less(area.x + width, BUTTON_WIDTH * 3)
-    let room = less(buttons, area.x + 12)
-    let wide = text_width(sf.title)
-    // Centered on the window, unless that would run into the buttons.
-    let centered = area.x + less(width, wide) / 2
-    let at = if centered + wide < buttons { centered } else { area.x + 12 + less(room, wide) }
-    draw_text(screen, at, top + (TITLE - LINE) / 2, buttons, sf.title, color)
+    let buttons = less(area.x + width, BUTTON_WIDTH * 3 + BUTTONS_END)
+    draw_text(screen, area.x + 12, top + (TITLE - LINE) / 2, buttons, sf.title, color)
 
     let middle = top + TITLE / 2
     let round = if focused { BUTTON_COLOR } else { BUTTON_IDLE }
@@ -126,9 +174,9 @@ fn draw_title(sf: Surface, area: Area, focused: bool, hover: u32, screen: Screen
     let close = grow + BUTTON_WIDTH
     let under_hide = if hover == HIDE { BUTTON_HOVER } else { round }
     let under_grow = if hover == MAXIMIZE { BUTTON_HOVER } else { round }
-    disc(screen, hide, middle, if hover == HIDE { 10 } else { 9 }, under_hide)
-    disc(screen, grow, middle, if hover == MAXIMIZE { 10 } else { 9 }, under_grow)
-    disc(screen, close, middle, if hover == CLOSE { 10 } else { 9 }, if hover == CLOSE { CLOSE_HOVER } else if focused { FOCUSED } else { BUTTON_IDLE })
+    disc(screen, hide, middle, 10, under_hide)
+    disc(screen, grow, middle, 10, under_grow)
+    disc(screen, close, middle, 10, if hover == CLOSE { CLOSE_HOVER } else if focused { FOCUSED } else { BUTTON_IDLE })
     fill(screen, Area { x: less(hide, 4), y: middle + 2, width: 8, height: 2 }, color)
     fill(screen, Area { x: less(grow, 4), y: less(middle, 4), width: 8, height: 8 }, color)
     fill(screen, Area { x: less(grow, 3), y: less(middle, 3), width: 6, height: 6 }, under_grow)
@@ -143,7 +191,7 @@ fn title_part(sf: Surface, x: u32, y: u32) -> u32 {
     if !sf.decorated || sf.hidden || sf.minimized || !sf.mapped { return 0 }
     let (width, _) = view_size(sf)
     if x < sf.x || x >= sf.x + width || y >= sf.y || y + TITLE < sf.y { return 0 }
-    let right = sf.x + width
+    let right = less(sf.x + width, BUTTONS_END)
     if x >= less(right, BUTTON_WIDTH) {
         CLOSE
     } else if x >= less(right, BUTTON_WIDTH * 2) {
@@ -164,4 +212,25 @@ test "title bar parts" {
     assert title_part(w, 20, 70) == 0
     assert text_width("Añ?") > 0 && text_width("\u{4e00}") == text_width("?")
     assert inside_corner(0, 0, 10) == 0 && inside_corner(9, 9, 10) == 256
+}
+
+test "the pieces of a rounded area cover each of its pixels once or not at all" {
+    let area = Area { x: 5, y: 7, width: 40, height: 30 }
+    let all = Area { x: 0, y: 0, width: 100, height: 100 }
+    let seen: Vec<u32> = Vec.filled(10000, 0)
+    for piece in rounded_pieces(area, 11, true, all) {
+        let c = piece.clip
+        assert contains(area, c)
+        for y in c.y..(c.y + c.height) {
+            for x in c.x..(c.x + c.width) { seen[(y * 100 + x).to_u64()] += 1 }
+        }
+    }
+    let painted: u32 = 0
+    for count in seen {
+        assert count <= 1
+        painted += count
+    }
+    // All but the four corners' outsides.
+    assert painted < 40 * 30 && painted > 40 * 30 - 4 * 11 * 11 / 3
+    assert seen[705] == 0 && seen[2205] == 1
 }

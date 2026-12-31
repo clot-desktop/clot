@@ -108,9 +108,9 @@ const LAYERS: u32 = 4
 const GAP: u32 = 6
 const BORDER: u32 = 1
 const FOCUSED: u32 = 0xdc1f3a
-const UNFOCUSED: u32 = 0x2a2a2e
+const UNFOCUSED: u32 = 0x2a2a30
 /// The thin line around a window.
-const EDGE: u32 = 0x45454d
+const EDGE: u32 = 0x45454f
 
 /// Where a frame is being composed. Nothing outside `clip` is touched.
 @derive(Copy)
@@ -459,30 +459,47 @@ fn contains(a: Area, b: Area) -> bool {
     b.x >= a.x && b.y >= a.y && b.x + b.width <= a.x + a.width && b.y + b.height <= a.y + a.height
 }
 
-/// The frame of a window, everything in it but the app's own area.
+/// The frame of a window: its border and title bar, and what shows through under the
+/// round corners of the app's area.
 fn paint_frame(sf: Surface, area: Area, focused: bool, hover: u32, screen: Screen) needs { Sys, std.Unsafe } {
     let title: u32 = if sf.decorated { TITLE } else { 0 }
     let frame = Area { x: less(area.x, BORDER), y: less(area.y, title + BORDER), width: area.width + BORDER * 2, height: area.height + title + BORDER * 2 }
     let edge = if focused { EDGE } else { UNFOCUSED }
-    let above = Area { x: frame.x, y: frame.y, width: frame.width, height: less(area.y, frame.y) }
-    if sf.decorated {
-        // Round at the top, where the title bar is ours to shape.
-        fill_rounded(screen, above, CORNER, edge)
-        fill_rounded(screen, Area { x: area.x, y: less(area.y, TITLE), width: area.width, height: TITLE }, CORNER - BORDER, if focused { BAR_COLOR } else { BAR_IDLE })
-    } else {
-        fill(screen, above, edge)
+    let under = area.y + area.height
+    let low = less(under, INNER_CORNER)
+    // The border and corners, not the middle: fading, the app's area must not tint.
+    let strips: [Area; 6] = [
+        Area { x: frame.x, y: frame.y, width: frame.width, height: less(area.y, frame.y) }
+        Area { x: frame.x, y: area.y, width: BORDER, height: less(low, area.y) }
+        Area { x: area.x + area.width, y: area.y, width: BORDER, height: less(low, area.y) }
+        Area { x: frame.x, y: low, width: CORNER, height: less(under, low) }
+        Area { x: less(area.x + area.width, INNER_CORNER), y: low, width: CORNER, height: less(under, low) }
+        Area { x: frame.x, y: under, width: frame.width, height: BORDER }
+    ]
+    // Where the two bottom corners meet in a narrow window, the second is left out.
+    for i in 0..6 {
+        if i == 4 && area.width < CORNER * 2 { continue }
+        fill_rounded(screen, frame, CORNER, true, strips[i], edge)
     }
-    fill(screen, Area { x: frame.x, y: area.y, width: less(area.x, frame.x), height: area.height }, edge)
-    fill(screen, Area { x: area.x + area.width, y: area.y, width: BORDER, height: area.height }, edge)
-    fill(screen, Area { x: frame.x, y: area.y + area.height, width: frame.width, height: BORDER }, edge)
-    if sf.decorated { draw_title(sf, area, focused, hover, screen) }
+    // An app with its own title bar gets its top corners cut as well.
+    if !sf.decorated {
+        let high = Area { x: area.x, y: area.y, width: INNER_CORNER, height: INNER_CORNER }
+        let other = Area { x: less(area.x + area.width, INNER_CORNER), y: area.y, width: INNER_CORNER, height: INNER_CORNER }
+        fill_rounded(screen, frame, CORNER, true, high, edge)
+        fill_rounded(screen, frame, CORNER, true, other, edge)
+        return
+    }
+    let bar = Area { x: area.x, y: less(area.y, TITLE), width: area.width, height: TITLE }
+    // Taller than the bar, so that only its top is round.
+    fill_rounded(screen, Area { x: bar.x, y: bar.y, width: bar.width, height: TITLE + INNER_CORNER }, INNER_CORNER, true, bar, if focused { BAR_COLOR } else { BAR_IDLE })
+    fill(screen, Area { x: area.x, y: less(area.y, 1), width: area.width, height: 1 }, BAR_RULE)
+    draw_title(sf, area, focused, hover, screen)
 }
 
-fn paint_window(sf: Surface, focused: bool, hover: u32, screen: Screen) needs { Sys, std.Unsafe } {
+/// What the app shows, in its area of the window.
+fn paint_content(sf: Surface, screen: Screen) needs { Sys, std.Unsafe } {
     let area = drawn_area(sf)
     let (width, height) = (area.width, area.height)
-    // Most redraws are inside the app's area: the frame and title are not touched then.
-    if !contains(area, screen.clip) { paint_frame(sf, area, focused, hover, screen) }
     // On its way somewhere: what the app last drew, at the size it is passing through.
     if sf.drawn.width != 0 {
         let content = content_of(sf)
@@ -496,18 +513,6 @@ fn paint_window(sf: Surface, focused: bool, hover: u32, screen: Screen) needs { 
     fill(screen, Area { x: area.x + wide, y: area.y, width: width - wide, height: height }, BACKGROUND)
     fill(screen, Area { x: area.x, y: area.y + tall, width: wide, height: height - tall }, BACKGROUND)
     paint(sf, area, sf.geometry_x, sf.geometry_y, screen)
-    // Three steps of dots in the corner that resizes.
-    if sf.decorated && sf.sent_states < 2 {
-        let right = area.x + area.width
-        let bottom = area.y + area.height
-        for row in 0..3 {
-            for col in 0..(row + 1) {
-                let x = less(right, col.to_u32() * 4 + 4)
-                let y = less(bottom, (2 - row).to_u32() * 4 + 4)
-                fill(screen, Area { x: x, y: y, width: 2, height: 2 }, EDGE)
-            }
-        }
-    }
 }
 
 /// `over` on top of `under`, `alpha` out of 256. Red and blue are mixed in one go.
