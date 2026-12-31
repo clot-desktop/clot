@@ -20,7 +20,7 @@
 | Piece | What it does |
 |---|---|
 | **Bar** | Launcher, terminal and file manager buttons; background apps, network, Bluetooth, volume, battery, clock and power |
-| **Launcher** | Lists your `.desktop` apps, filters as you type, arrows and Enter |
+| **Start menu** | Pinned apps as a grid and every `.desktop` app as a list; search as you type, arrows and Enter; settings and power |
 | **Power menu** | Suspend, log out, restart, shut down; the last three ask twice |
 | **Notifications** | Cards under the top right corner; click to dismiss |
 | **Wallpaper** | A clot, drawn dot by dot in Blood |
@@ -53,7 +53,7 @@ Inside a compositor that supports layer shell (KWin, labwc, Sway, Hyprland):
 
 ```sh
 ./clot              # the bar
-./clot launcher     # the launcher
+./clot launcher     # the start menu
 ./clot dock         # the task bar
 ./clot power        # the power menu
 ./clot wallpaper    # the wallpaper
@@ -72,6 +72,7 @@ dock = autohide    # or: always, off
 dock_delay = 600   # milliseconds before it hides
 dock_margin = 8    # pixels above the screen edge
 dock_pinned = org.kde.konsole, org.kde.dolphin, firefox   # .desktop names; empty for none
+menu_pinned = firefox, org.kde.dolphin, Alacritty          # top of the start menu, up to 8
 ```
 
 The dock is the floating task bar at the bottom: click a window to bring it up, click the
@@ -112,7 +113,8 @@ status.blood      network, volume and battery
 notify.blood      notifications
 dock.blood        task bar
 config.blood      config file
-launcher.blood    app launcher and power menu
+start.blood       start menu
+launcher.blood    .desktop apps and the power menu
 wallpaper.blood   wallpaper
 bar.c             Wayland, drawing and input
 notify.c          D-Bus notification service

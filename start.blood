@@ -1,0 +1,376 @@
+/// The start menu: a search field, the pinned apps as a grid, every app as a list and a
+/// footer with the user, settings and power. Typing turns it into a list of results.
+namespace clot
+
+const START_WIDTH: u32 = 420
+const START_HEIGHT: u32 = 496
+const MARGIN: u32 = 14
+const COLUMNS: u64 = 4
+const MOST_PINNED: u64 = 8
+const TILE_WIDTH: u32 = 98
+const TILE_HEIGHT: u32 = 80
+const TILE_ICON: u32 = 40
+const ROW_HEIGHT: u32 = 32
+const ROW_ICON: u32 = 20
+/// A section name and the room it takes.
+const LABEL_HEIGHT: u32 = 22
+/// Where what is below the search field begins, and where the footer does.
+const BODY_TOP: u32 = 62
+const FOOTER_TOP: u32 = 444
+const BUTTON: u32 = 32
+
+// The `sello` theme of DESIGN.md.
+const SURFACE: u32 = 0x17171a
+const FIELD: u32 = 0x121215
+const BORDER: u32 = 0x2a2a30
+const CONTROL: u32 = 0x2c2c32
+const CHOSEN: u32 = 0x2a2a30
+
+const KEY_LEFT: u32 = 0xff51
+const KEY_RIGHT: u32 = 0xff53
+
+/// What is under the pointer.
+const NOWHERE: u32 = 0
+const TILE: u32 = 1
+const LINE: u32 = 2
+const SETTINGS: u32 = 3
+const POWER_OFF: u32 = 4
+
+/// `index` counts among the tiles, or among the apps of the list.
+@derive(Copy)
+struct Spot { kind: u32 = 0, index: u64 = 0 }
+
+/// How the middle is shared between the grid and the list.
+@derive(Copy)
+struct Layout { pins: u64, list_top: u32, rows: u64 }
+
+/// An icon that has been looked for; 0 if there is none.
+struct Loaded { name: str, id: u32 }
+
+/// The menu as it is now. `selected` counts the tiles first and then the list, `top` is the
+/// first app the list shows and `footer` the button under the pointer.
+@derive(Copy)
+struct Picked { selected: u64 = 0, top: u64 = 0, footer: u32 = 0 }
+
+fn start_layout(pins: u64, searching: bool) -> Layout {
+    let shown: u64 = if searching { 0 } else { pins }
+    let top = BODY_TOP
+    if shown > 0 { top += LABEL_HEIGHT + ((shown + COLUMNS - 1) / COLUMNS).to_u32() * TILE_HEIGHT }
+    if !searching { top += LABEL_HEIGHT }
+    Layout { pins: shown, list_top: top, rows: ((FOOTER_TOP - top) / ROW_HEIGHT).to_u64() }
+}
+
+fn tile_place(i: u64) -> (u32, u32) {
+    (MARGIN + (i % COLUMNS).to_u32() * TILE_WIDTH, BODY_TOP + LABEL_HEIGHT + (i / COLUMNS).to_u32() * TILE_HEIGHT)
+}
+
+fn button_left(kind: u32) -> u32 {
+    let power = START_WIDTH - MARGIN - BUTTON
+    if kind == POWER_OFF { power } else { power - BUTTON - 8 }
+}
+
+/// What is at (`x`, `y`), with a list of `count` apps scrolled to `top`.
+fn start_spot(layout: Layout, top: u64, count: u64, x: u32, y: u32) -> Spot {
+    if y >= FOOTER_TOP {
+        for kind in [SETTINGS, POWER_OFF] {
+            let left = button_left(kind)
+            if x >= left && x < left + BUTTON && y >= FOOTER_TOP + 10 && y < FOOTER_TOP + 10 + BUTTON {
+                return Spot { kind: kind }
+            }
+        }
+        return Spot {}
+    }
+    for i in 0..layout.pins {
+        let at = tile_place(i)
+        if x >= at.0 && x < at.0 + TILE_WIDTH && y >= at.1 && y < at.1 + TILE_HEIGHT {
+            return Spot { kind: TILE, index: i }
+        }
+    }
+    if y >= layout.list_top && x >= MARGIN && x < START_WIDTH - MARGIN {
+        let row = ((y - layout.list_top) / ROW_HEIGHT).to_u64()
+        if row < layout.rows && top + row < count { return Spot { kind: LINE, index: top + row } }
+    }
+    Spot {}
+}
+
+/// Where an arrow takes the selection, among `pins` tiles followed by the list.
+fn start_step(selected: u64, pins: u64, total: u64, key: u32) -> u64 {
+    if total == 0 { return 0 }
+    if selected < pins {
+        if key == KEY_LEFT && selected > 0 { return selected - 1 }
+        if key == KEY_RIGHT && selected + 1 < pins { return selected + 1 }
+        if key == KEY_UP && selected >= COLUMNS { return selected - COLUMNS }
+        if key == KEY_DOWN {
+            if selected + COLUMNS < pins { return selected + COLUMNS }
+            // A shorter row below: go to its end. From the last row, into the list.
+            if selected / COLUMNS < (pins - 1) / COLUMNS { return pins - 1 }
+            if pins < total { return pins }
+        }
+        return selected
+    }
+    if key == KEY_UP {
+        if selected > pins { return selected - 1 }
+        if pins > 0 { return (pins - 1) / COLUMNS * COLUMNS }
+    }
+    if key == KEY_DOWN && selected + 1 < total { return selected + 1 }
+    selected
+}
+
+/// The first app the list must show so that the selection is in sight.
+fn start_follow(top: u64, selected: u64, pins: u64, rows: u64) -> u64 {
+    if selected < pins { return 0 }
+    let i = selected - pins
+    if i < top { return i }
+    if i >= top + rows { return i + 1 - rows }
+    top
+}
+
+/// The indexes of the apps named in `list`, in its order, up to `MOST_PINNED`.
+fn pinned_apps(apps: Vec<App>, list: str) -> Vec<u64> {
+    let found: Vec<u64> = []
+    for id in pinned_ids(list) {
+        for i in 0..apps.len() {
+            if apps[i].id == id && found.len() < MOST_PINNED { found.push(i) }
+        }
+    }
+    found
+}
+
+fn shortened(text: str, most: u64) -> str {
+    if text.len() <= most { return text.clone() }
+    let cut = text[0..text.floor_char_boundary(most - 2)].clone()
+    "$cut…"
+}
+
+fn icon_of(mut loaded: Vec<Loaded>, name: str, home: str) -> u32 needs { Bar } {
+    for i in 0..loaded.len() {
+        if loaded[i].name == name { return loaded[i].id }
+    }
+    let id: u32 = 0
+    for path in icon_paths(name, home) {
+        id = Bar.icon_load(std.bytes.of_str(path))
+        if id != 0 { break }
+    }
+    loaded.push(Loaded { name: name.clone(), id: id })
+    id
+}
+
+/// The app's icon, or its first letter on a square when it has none.
+fn app_icon(app: App, x: u32, y: u32, size: u32, mut loaded: Vec<Loaded>, home: str) needs { Bar } {
+    let id = icon_of(mut loaded, app.icon, home)
+    if id != 0 {
+        Bar.icon_draw(id, x, y, size)
+        return
+    }
+    Bar.round(x, y, size, size, size / 4, CONTROL)
+    let name = lower(app.name)
+    if name.is_empty() { return }
+    let letter = name[0..name.floor_char_boundary(1)].clone()
+    let wide = Bar.text_width(std.bytes.of_str(letter))
+    // Text is centered on a height of 30 from where it is put.
+    let _ = Bar.text(x + (size - wide) / 2, y + size / 2 - 15, std.bytes.of_str(letter), FOREGROUND)
+}
+
+fn draw_field(query: str, accent: u32) needs { Bar } {
+    let width = START_WIDTH - MARGIN * 2
+    Bar.round(MARGIN, MARGIN, width, 36, 8, accent)
+    Bar.round(MARGIN + 1, MARGIN + 1, width - 2, 34, 7, FIELD)
+    icon_at(MARGIN + 12, MARGIN + 11, SEARCH, DIM)
+    let start = MARGIN + 36
+    let typed = Bar.text(start, MARGIN + 3, std.bytes.of_str(query), FOREGROUND)
+    Bar.rect(start + typed + 1, MARGIN + 10, 2, 16, accent)
+    if query.is_empty() {
+        let _ = Bar.text(start + 8, MARGIN + 3, std.bytes.of_str("search apps"), DIM)
+    }
+}
+
+fn draw_tiles(apps: Vec<App>, pins: Vec<u64>, selected: u64, mut loaded: Vec<Loaded>, home: str) needs { Bar } {
+    let _ = Bar.small(MARGIN + 6, BODY_TOP - 6, std.bytes.of_str("pinned"), DIM)
+    for i in 0..pins.len() {
+        let at = tile_place(i)
+        if selected == i { Bar.round(at.0 + 2, at.1, TILE_WIDTH - 4, TILE_HEIGHT - 2, 8, CHOSEN) }
+        let index = pins[i]
+        app_icon(apps[index], at.0 + (TILE_WIDTH - TILE_ICON) / 2, at.1 + 8, TILE_ICON, mut loaded, home)
+        let name = shortened(lower(apps[index].name), 14)
+        let wide = Bar.small_width(std.bytes.of_str(name))
+        let left = if wide < TILE_WIDTH { at.0 + (TILE_WIDTH - wide) / 2 } else { at.0 }
+        let _ = Bar.small(left, at.1 + 49, std.bytes.of_str(name), FOREGROUND)
+    }
+}
+
+fn draw_list(apps: Vec<App>, found: Vec<u64>, layout: Layout, picked: Picked, mut loaded: Vec<Loaded>, home: str) needs { Bar } {
+    for row in 0..layout.rows {
+        let i = picked.top + row
+        if i >= found.len() { break }
+        let y = layout.list_top + row.to_u32() * ROW_HEIGHT
+        if picked.selected == layout.pins + i { Bar.round(MARGIN, y, START_WIDTH - MARGIN * 2, ROW_HEIGHT, 8, CHOSEN) }
+        let index = found[i]
+        app_icon(apps[index], MARGIN + 10, y + (ROW_HEIGHT - ROW_ICON) / 2, ROW_ICON, mut loaded, home)
+        let name = shortened(lower(apps[index].name), 40)
+        let _ = Bar.text(MARGIN + 42, y + 1, std.bytes.of_str(name), FOREGROUND)
+    }
+    if found.is_empty() {
+        let _ = Bar.text(MARGIN + 10, layout.list_top, std.bytes.of_str("no results"), DIM)
+    }
+    // How far down the list we are.
+    if found.len() > layout.rows {
+        let track = layout.rows.to_u32() * ROW_HEIGHT
+        let thumb = std.num.max(track * layout.rows.to_u32() / found.len().to_u32(), 16)
+        let down = (track - thumb) * picked.top.to_u32() / (found.len() - layout.rows).to_u32()
+        Bar.round(START_WIDTH - 9, layout.list_top + down, 4, thumb, 2, CONTROL)
+    }
+}
+
+fn draw_footer(user: str, footer: u32, accent: u32) needs { Bar } {
+    Bar.rect(1, FOOTER_TOP, START_WIDTH - 2, 1, BORDER)
+    let top = FOOTER_TOP + 10
+    Bar.round(MARGIN, top + 2, 28, 28, 14, accent)
+    let letter = user[0..user.floor_char_boundary(1)].clone()
+    let wide = Bar.text_width(std.bytes.of_str(letter))
+    let _ = Bar.text(MARGIN + (28 - wide) / 2, top + 1, std.bytes.of_str(letter), FOREGROUND)
+    let _ = Bar.text(MARGIN + 38, top + 1, std.bytes.of_str(shortened(user, 24)), FOREGROUND)
+    for kind in [SETTINGS, POWER_OFF] {
+        let left = button_left(kind)
+        Bar.round(left, top, BUTTON, BUTTON, 8, if footer == kind { 0x3a3a42 } else { CONTROL })
+        if kind == SETTINGS {
+            icon_at(left + (BUTTON - icon_width(GEAR)) / 2, top + 9, GEAR, FOREGROUND)
+        } else {
+            icon_at(left + (BUTTON - icon_width(POWER)) / 2, top + 7, POWER, accent)
+        }
+    }
+}
+
+/// There is no settings app yet: this opens the config file, with what it can say written in
+/// it the first time.
+fn open_settings(term: str) needs { Bar } {
+    let keys = "# terminal = konsole\\n# files = dolphin\\n# accent = #dc1f3a\\n# dock = autohide\\n# dock_pinned = org.kde.konsole, org.kde.dolphin, firefox\\n# menu_pinned = firefox, org.kde.dolphin\\n"
+    let edit = "f=$$HOME/.config/clot/config; mkdir -p $$HOME/.config/clot; [ -e $$f ] || printf \"$keys\" > $$f; $${EDITOR:-nano} $$f"
+    Bar.spawn(std.bytes.of_str("$term -e sh -c '$edit'"))
+}
+
+fn open_app(app: App) needs { Bar } {
+    Bar.spawn(std.bytes.of_str(app.exec))
+    Bar.close()
+}
+
+/// Opens what is at `selected`: a tile or an app of the list.
+fn open_selected(apps: Vec<App>, pins: Vec<u64>, found: Vec<u64>, shown: u64, selected: u64) needs { Bar } {
+    if selected < shown {
+        open_app(apps[pins[selected]])
+    } else if selected - shown < found.len() {
+        open_app(apps[found[selected - shown]])
+    }
+}
+
+fn run_start(config: Config) -> u8 needs { Bar, std.sys.Fs, std.sys.Env } {
+    let apps = load_apps(config.terminal)
+    let pins = pinned_apps(apps, config.menu_pinned)
+    let home = std.sys.Env.var("HOME") ?? ""
+    let user = std.sys.Env.var("USER") ?? "user"
+    if Bar.open(AT_CORNER, START_WIDTH, START_HEIGHT) != 0 { return 1 }
+    let loaded: Vec<Loaded> = []
+    let query = ""
+    let found = matches(apps, query)
+    let picked = Picked {}
+    let value: u32 = 0
+    let extra: u32 = 0
+    loop {
+        let event = Bar.next(mut value, mut extra)
+        let layout = start_layout(pins.len(), !query.is_empty())
+        let total = layout.pins + found.len()
+        if event == EVENT_DRAW {
+            Bar.round(0, 0, START_WIDTH, START_HEIGHT, 12, BORDER)
+            Bar.round(1, 1, START_WIDTH - 2, START_HEIGHT - 2, 11, SURFACE)
+            draw_field(query, config.accent)
+            if layout.pins > 0 { draw_tiles(apps, pins, picked.selected, mut loaded, home) }
+            if query.is_empty() {
+                let _ = Bar.small(MARGIN + 6, layout.list_top - LABEL_HEIGHT - 6, std.bytes.of_str("all apps"), DIM)
+            }
+            draw_list(apps, found, layout, picked, mut loaded, home)
+            draw_footer(user, picked.footer, config.accent)
+            Bar.commit()
+        } else if event == EVENT_HOVER {
+            let spot = start_spot(layout, picked.top, found.len(), value, extra)
+            let selected = picked.selected
+            if spot.kind == TILE { selected = spot.index }
+            if spot.kind == LINE { selected = layout.pins + spot.index }
+            let footer = if spot.kind == SETTINGS || spot.kind == POWER_OFF { spot.kind } else { NOWHERE }
+            if selected != picked.selected || footer != picked.footer {
+                picked.selected = selected
+                picked.footer = footer
+                Bar.redraw()
+            }
+        } else if event == EVENT_CLICK {
+            let spot = start_spot(layout, picked.top, found.len(), value, extra)
+            if spot.kind == TILE { open_app(apps[pins[spot.index]]) }
+            if spot.kind == LINE { open_app(apps[found[spot.index]]) }
+            if spot.kind == SETTINGS {
+                open_settings(config.terminal)
+                Bar.close()
+            }
+            if spot.kind == POWER_OFF {
+                Bar.spawn_self(std.bytes.of_str("power"))
+                Bar.close()
+            }
+        } else if event == EVENT_SCROLL {
+            if extra == 1 {
+                if picked.top > 0 { picked.top -= 1 }
+            } else {
+                if picked.top + layout.rows < found.len() { picked.top += 1 }
+            }
+        } else if event == EVENT_KEY {
+            if value == KEY_ESCAPE {
+                Bar.close()
+            } else if value == KEY_RETURN || value == KEY_KEYPAD_ENTER {
+                open_selected(apps, pins, found, layout.pins, picked.selected)
+            } else if value == KEY_UP || value == KEY_DOWN || value == KEY_LEFT || value == KEY_RIGHT {
+                picked.selected = start_step(picked.selected, layout.pins, total, value)
+                picked.top = start_follow(picked.top, picked.selected, layout.pins, layout.rows)
+            } else if value == KEY_BACKSPACE || extra >= 32 {
+                if value == KEY_BACKSPACE { query = erase(query) } else { query = type_char(query, extra) }
+                found = matches(apps, query)
+                picked = Picked {}
+            }
+        } else {
+            break
+        }
+        continue()
+    }
+    0
+}
+
+test "the list takes what the grid leaves" {
+    assert start_layout(8, false).rows == 5
+    assert start_layout(3, false).rows == 8
+    assert start_layout(0, false).rows == 11
+    assert start_layout(8, true).rows == 11 && start_layout(8, true).pins == 0
+}
+
+test "arrows walk the grid and then the list" {
+    // Six tiles in two rows, then ten apps.
+    assert start_step(0, 6, 16, KEY_RIGHT) == 1
+    assert start_step(1, 6, 16, KEY_DOWN) == 5
+    assert start_step(3, 6, 16, KEY_DOWN) == 5
+    assert start_step(5, 6, 16, KEY_DOWN) == 6
+    assert start_step(6, 6, 16, KEY_UP) == 4
+    assert start_step(0, 6, 16, KEY_UP) == 0
+    assert start_step(15, 6, 16, KEY_DOWN) == 15
+    assert start_follow(0, 12, 6, 5) == 2
+    assert start_follow(2, 7, 6, 5) == 1
+}
+
+test "the pointer finds tiles, rows and buttons" {
+    let layout = start_layout(8, false)
+    assert start_spot(layout, 0, 20, MARGIN + 5, BODY_TOP + LABEL_HEIGHT + 5).kind == TILE
+    assert start_spot(layout, 0, 20, MARGIN + TILE_WIDTH + 5, BODY_TOP + LABEL_HEIGHT + TILE_HEIGHT + 5).index == 5
+    assert start_spot(layout, 2, 20, 100, layout.list_top + ROW_HEIGHT + 1).index == 3
+    assert start_spot(layout, 0, 0, 100, layout.list_top + 1).kind == NOWHERE
+    assert start_spot(layout, 0, 20, START_WIDTH - MARGIN - 4, FOOTER_TOP + 20).kind == POWER_OFF
+    assert start_spot(layout, 0, 20, START_WIDTH - MARGIN - BUTTON - 12, FOOTER_TOP + 20).kind == SETTINGS
+}
+
+test "pinned apps keep the order of the list" {
+    let apps: Vec<App> = [App { name: "A", exec: "a", id: "a" }, App { name: "B", exec: "b", id: "b" }]
+    let pins = pinned_apps(apps, "b, missing, a")
+    assert pins.len() == 2 && pins[0] == 1
+}

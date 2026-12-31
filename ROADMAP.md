@@ -40,7 +40,7 @@ by how much it shows in daily use. It all targets Clot's own compositor.
 - [x] Resize a snapped window from its edges, the window beside it following; dragging it
       away gives back its former size
 - [ ] Workspaces (Super+1 to 4) and show the desktop
-- [ ] A new start menu, as in [DESIGN.md](DESIGN.md)
+- [x] A new start menu, as in [DESIGN.md](DESIGN.md)
 - [x] Windows that travel to where they snap or maximize, grow as they open and shrink down
       when minimized; title bar buttons that answer the pointer
 - [x] Menus and panels that drop from where they belong, and notifications that slide in

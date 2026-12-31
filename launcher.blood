@@ -1,7 +1,8 @@
-/// Launcher: reads the `.desktop` files, filters as you type and opens your pick.
+/// The apps in the `.desktop` files, and a list that filters as you type and opens your pick.
 namespace clot
 
 const WIDTH: u32 = 520
+/// The most entries a list shows at once.
 const ROWS: u64 = 10
 const HIGHLIGHT: u32 = 0x191919
 
@@ -17,7 +18,7 @@ const KEY_UP: u32 = 0xff52
 const KEY_DOWN: u32 = 0xff54
 
 /// A menu entry. `confirm` asks for a second Enter before running it.
-pub struct App { name: str, exec: str, confirm: bool = false }
+pub struct App { name: str, exec: str, confirm: bool = false, id: str = "", icon: str = "" }
 
 /// ASCII lowercase, for case-insensitive search.
 fn lower(s: str) -> str {
@@ -58,17 +59,28 @@ fn parse_entry(text: str, term: str) -> Option<App> {
     }
     if name.is_empty() || exec.is_empty() { return .None }
     if terminal { exec = "$term -e $exec" }
-    .Some(App { name: name, exec: exec })
+    .Some(App { name: name, exec: exec, icon: icon_name(text) })
 }
 
-/// Adds the apps in `dir`. Whatever cannot be read is skipped.
+fn has_app(apps: Vec<App>, id: str) -> bool {
+    for app in apps {
+        if app.id == id { return true }
+    }
+    false
+}
+
+/// Adds the apps in `dir` that are not there yet. Whatever cannot be read is skipped.
 fn load_dir(dir: str, term: str, mut apps: Vec<App>) needs { std.sys.Fs } {
     try {
         for entry in std.sys.Fs.list(dir)? {
             if entry.name.ends_with(".desktop") {
+                let id = entry.name[0..entry.name.len() - 8].clone()
+                if has_app(apps, id) { continue }
                 let path = std.path.join(dir, entry.name)
                 try {
-                    if parse_entry(std.sys.Fs.read_text(path)?, term) is .Some(app) { apps.push(app.clone()) }
+                    if parse_entry(std.sys.Fs.read_text(path)?, term) is .Some(app) {
+                        apps.push(App { name: app.name.clone(), exec: app.exec.clone(), id: id, icon: app.icon.clone() })
+                    }
                 } catch {
                     _ => {}
                 }
@@ -81,10 +93,11 @@ fn load_dir(dir: str, term: str, mut apps: Vec<App>) needs { std.sys.Fs } {
 
 fn load_apps(term: str) -> Vec<App> needs { std.sys.Fs, std.sys.Env } {
     let apps: Vec<App> = []
-    load_dir("/usr/share/applications", term, mut apps)
+    // The user's own entry for an app goes before the system's.
     if std.sys.Env.var("HOME") is .Some(home) {
         load_dir(std.path.join(home, ".local/share/applications"), term, mut apps)
     }
+    load_dir("/usr/share/applications", term, mut apps)
     apps.sort_by { (a: App, b: App) -> Ordering => lower(a.name).cmp(lower(b.name)) }
     apps
 }
@@ -225,10 +238,6 @@ fn run_menu(place: u32, apps: Vec<App>, hint: str, rows: u64, accent: u32) -> u8
         continue()
     }
     0
-}
-
-fn run_launcher(config: Config) -> u8 needs { Bar, std.sys.Fs, std.sys.Env } {
-    run_menu(AT_CORNER, load_apps(config.terminal), "search", ROWS, config.accent)
 }
 
 fn power_entries() -> Vec<App> {

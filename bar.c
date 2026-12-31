@@ -62,7 +62,7 @@ static struct {
     struct zwlr_foreign_toplevel_manager_v1 *toplevels;
     struct window windows[MAX_WINDOWS];
     unsigned window_count;
-    int windows_changed, hover, hover_changed;
+    int windows_changed, hover, hover_changed, moved;
     uint64_t wake_at; /* monotonic ms, 0 for never */
     int clicked, menu_clicked;
     uint32_t click_x;
@@ -86,11 +86,29 @@ void bar_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t rgb) {
     cairo_fill(bar.cr);
 }
 
+/* A rectangle with rounded corners; what is around them stays transparent. */
+void bar_round(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t radius, uint32_t rgb) {
+    if (!bar.cr) return;
+    double r = radius, quarter = 1.5707963267948966;
+    set_color(rgb);
+    cairo_new_sub_path(bar.cr);
+    cairo_arc(bar.cr, x + w - r, y + r, r, -quarter, 0);
+    cairo_arc(bar.cr, x + w - r, y + h - r, r, 0, quarter);
+    cairo_arc(bar.cr, x + r, y + h - r, r, quarter, 2 * quarter);
+    cairo_arc(bar.cr, x + r, y + r, r, 2 * quarter, 3 * quarter);
+    cairo_close_path(bar.cr);
+    cairo_fill(bar.cr);
+}
+
+#define TEXT "IBM Plex Mono, Open Mono, monospace 10"
+/* For hints and the names under icons. */
+#define SMALL "IBM Plex Mono, Open Mono, monospace 8.25"
+
 /* Draws vertically centered text (if paint) and returns its width. */
-static uint32_t layout_text(uint32_t x, uint32_t y, const uint8_t *s, size_t n, uint32_t rgb, int paint) {
+static uint32_t layout_text(uint32_t x, uint32_t y, const uint8_t *s, size_t n, uint32_t rgb, int paint, const char *face) {
     if (!bar.cr) return 0;
     PangoLayout *layout = pango_cairo_create_layout(bar.cr);
-    PangoFontDescription *font = pango_font_description_from_string("IBM Plex Mono, Open Mono, monospace 10");
+    PangoFontDescription *font = pango_font_description_from_string(face);
     pango_layout_set_font_description(layout, font);
     pango_layout_set_text(layout, (const char *)s, (int)n);
     int w, h;
@@ -105,8 +123,13 @@ static uint32_t layout_text(uint32_t x, uint32_t y, const uint8_t *s, size_t n, 
     return (uint32_t)w;
 }
 
-uint32_t bar_text(uint32_t x, uint32_t y, const uint8_t *s, size_t n, uint32_t rgb) { return layout_text(x, y, s, n, rgb, 1); }
-uint32_t bar_text_width(const uint8_t *s, size_t n) { return layout_text(0, 0, s, n, 0, 0); }
+uint32_t bar_text(uint32_t x, uint32_t y, const uint8_t *s, size_t n, uint32_t rgb) { return layout_text(x, y, s, n, rgb, 1, TEXT); }
+uint32_t bar_text_width(const uint8_t *s, size_t n) { return layout_text(0, 0, s, n, 0, 0, TEXT); }
+uint32_t bar_small(uint32_t x, uint32_t y, const uint8_t *s, size_t n, uint32_t rgb) { return layout_text(x, y, s, n, rgb, 1, SMALL); }
+uint32_t bar_small_width(const uint8_t *s, size_t n) { return layout_text(0, 0, s, n, 0, 0, SMALL); }
+
+/* Asks bar_next for an EVENT_DRAW: for what changes without a click or a key. */
+void bar_redraw(void) { bar.dirty = 1; }
 
 /* Runs a command without leaving zombies. */
 void bar_spawn(const uint8_t *s, size_t n) {
@@ -210,7 +233,7 @@ void bar_commit(void) {
 /* --- events --- */
 static void pointer_enter(void *d, struct wl_pointer *p, uint32_t serial, struct wl_surface *s, wl_fixed_t x, wl_fixed_t y) { bar.pointer_x = wl_fixed_to_double(x); bar.pointer_y = wl_fixed_to_double(y); bar.hover = 1; bar.hover_changed = 1; }
 static void pointer_leave(void *d, struct wl_pointer *p, uint32_t serial, struct wl_surface *s) { bar.hover = 0; bar.hover_changed = 1; }
-static void pointer_motion(void *d, struct wl_pointer *p, uint32_t time, wl_fixed_t x, wl_fixed_t y) { bar.pointer_x = wl_fixed_to_double(x); bar.pointer_y = wl_fixed_to_double(y); }
+static void pointer_motion(void *d, struct wl_pointer *p, uint32_t time, wl_fixed_t x, wl_fixed_t y) { bar.pointer_x = wl_fixed_to_double(x); bar.pointer_y = wl_fixed_to_double(y); bar.moved = 1; }
 static void pointer_button(void *d, struct wl_pointer *p, uint32_t serial, uint32_t time, uint32_t button, uint32_t state) {
     if (button == BTN_LEFT && state == WL_POINTER_BUTTON_STATE_PRESSED && bar.pointer_x >= 0) {
         bar.click_x = (uint32_t)bar.pointer_x;
@@ -369,7 +392,7 @@ uint32_t bar_window_id(uint32_t i, uint8_t *out, size_t n) {
 }
 
 /* --- icons --- */
-#define MAX_ICONS 64
+#define MAX_ICONS 256
 static struct { RsvgHandle *svg; cairo_surface_t *png; } icons[MAX_ICONS];
 static uint32_t icon_count;
 
@@ -609,6 +632,13 @@ uint32_t bar_next(uint32_t *value, uint32_t *extra) {
             bar.windows_changed = 0;
             bar.dirty = 1;
             return EVENT_WINDOWS;
+        }
+        /* The start menu follows the pointer: (x, y) of where it is now. */
+        if (bar.mode == 6 && bar.moved) {
+            bar.moved = 0;
+            *value = bar.pointer_x > 0 ? (uint32_t)bar.pointer_x : 0;
+            *extra = bar.pointer_y > 0 ? (uint32_t)bar.pointer_y : 0;
+            return EVENT_HOVER;
         }
         if (bar.mode == 4) {
             if (bar.hover_changed) {

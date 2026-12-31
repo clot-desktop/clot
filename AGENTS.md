@@ -55,6 +55,10 @@ So C never calls Blood here. Blood owns the main loop and asks C for the next ev
 - `[u8]` arrives in C as `(const uint8_t *, size_t)`; `mut x: u32` as `uint32_t *`.
 - Pass a `str` as `std.bytes.of_str(s)`.
 
+### Strings
+
+- `"$name"` and `"${a.b}"` interpolate; `$$` writes a literal `$`.
+
 ### Standard library
 
 - Command arguments are added with a free function, not a method:

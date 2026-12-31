@@ -13,6 +13,8 @@ pub struct Config {
     dock_margin: u32 = 8
     /// Apps that stay on the dock: .desktop file names, separated by commas.
     dock_pinned: str = "org.kde.konsole, org.kde.dolphin, firefox"
+    /// The apps at the top of the start menu: .desktop file names, up to eight are shown.
+    menu_pinned: str = "firefox, org.kde.dolphin, org.kde.konsole, Alacritty, org.kde.kate, org.kde.gwenview, org.kde.elisa, systemsettings, org.kde.plasma-systemmonitor"
 }
 
 /// `#rrggbb`, or `.None` if it is anything else.
@@ -57,6 +59,7 @@ fn parse_config(text: str) -> Config {
         let value = line[at + 1..line.len()].trim()
         // An empty list is a choice: nothing pinned.
         if key == "dock_pinned" { config.dock_pinned = value.clone() }
+        if key == "menu_pinned" { config.menu_pinned = value.clone() }
         if value.is_empty() { continue }
         if key == "terminal" { config.terminal = value.clone() }
         if key == "files" { config.files = value.clone() }

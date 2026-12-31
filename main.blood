@@ -9,6 +9,10 @@ extern service Bar {
     fn text(x: u32, y: u32, s: [u8], rgb: u32) -> u32 = "bar_text"
     fn text_width(s: [u8]) -> u32 = "bar_text_width"
     fn commit() = "bar_commit"
+    fn round(x: u32, y: u32, w: u32, h: u32, radius: u32, rgb: u32) = "bar_round"
+    fn small(x: u32, y: u32, s: [u8], rgb: u32) -> u32 = "bar_small"
+    fn small_width(s: [u8]) -> u32 = "bar_small_width"
+    fn redraw() = "bar_redraw"
     fn close() = "bar_close"
     fn spawn(cmd: [u8]) = "bar_spawn"
     fn spawn_self(arg: [u8]) = "bar_spawn_self"
@@ -366,7 +370,7 @@ pub fn main() -> u8 {
                         if toggle_menu(mode) {
                             0
                         } else if mode == "launcher" {
-                            run_launcher(config)
+                            run_start(config)
                         } else if mode == "bluetooth" || mode == "wifi" {
                             run_flyout(mode == "wifi", config)
                         } else {
