@@ -1,14 +1,20 @@
-/// Windows and menus fade in as they rise into place, and leave the same way when minimized.
+/// Windows fade in as they grow into place, shrink to the bottom when minimized and travel
+/// to where they are snapped or maximized. Menus, panels and notifications come in from
+/// where they belong.
 namespace wm
 
-const ANIMATION_MS: u64 = 140
-/// Pixels below their place they start at.
-const SINK: u32 = 16
+const ANIMATION_MS: u64 = 240
+const SHRINK_MS: u64 = 300
+const TRAVEL_MS: u64 = 300
+/// How far from their place menus and panels start.
+const SLIDE: u32 = 24
+/// The size a window starts at, out of 256 of its own.
+const BORN: u32 = 205
 
-/// Fast at first, settling at the end. `passed` out of `ANIMATION_MS`, the result out of 256.
-fn eased(passed: u64) -> u32 {
-    if passed >= ANIMATION_MS { return 256 }
-    let left = (256 - passed * 256 / ANIMATION_MS).to_u32()
+/// Fast at first, settling at the end: `passed` out of `whole`, the result out of 256.
+fn eased(passed: u64, whole: u64) -> u32 {
+    if passed >= whole { return 256 }
+    let left = (256 - passed * 256 / whole).to_u32()
     256 - left * left / 256
 }
 
@@ -35,7 +41,7 @@ fn animate(mut sf: Surface, now: u64) -> bool {
         sf.shade = 256
         return false
     }
-    let at = eased(now - sf.since)
+    let at = eased(now - sf.since, if sf.fading { SHRINK_MS } else { ANIMATION_MS })
     sf.shade = if sf.fading { 256 - at } else { at }
     if at == 256 {
         sf.since = 0
@@ -46,11 +52,88 @@ fn animate(mut sf: Surface, now: u64) -> bool {
     true
 }
 
-fn animate_all(mut clients: Vec<Client>, now: u64) -> bool {
+/// How a window is laid out: 0 free, otherwise which part of the screen it was given.
+fn shape(sf: Surface) -> u32 {
+    if sf.sent_states < 2 { return 0 }
+    1 + sf.snap + (if sf.maximized { FULL * 2 } else { 0 })
+}
+
+/// Where a minimized window goes: the middle of the bottom edge, where the dock is.
+fn dock_spot(width: u32, height: u32) -> Area {
+    Area { x: less(width / 2, 48), y: less(height, 40), width: 96, height: 24 }
+}
+
+/// An area `scale` out of 256 of the size of `area`, around the same middle.
+fn scaled_down(area: Area, scale: u32) -> Area {
+    let width = area.width * scale / 256
+    let height = area.height * scale / 256
+    Area { x: area.x + (area.width - width) / 2, y: area.y + (area.height - height) / 2, width: width, height: height }
+}
+
+/// Decides where a window's content is drawn this frame: `drawn` stays empty while that is
+/// simply where the window is. A window held by the pointer never lags behind it. True
+/// while it travels.
+fn travel(mut sf: Surface, now: u64, screen_width: u32, screen_height: u32, held: bool) -> bool {
+    sf.drawn = Area { x: 0, y: 0, width: 0, height: 0 }
+    if sf.toplevel == 0 || !sf.mapped { return false }
+    let (width, height) = view_size(sf)
+    let place = Area { x: sf.x, y: sf.y, width: width, height: height }
+    let kind = shape(sf)
+    if kind != sf.shape {
+        sf.shape = kind
+        if sf.last.width != 0 && !held && !sf.minimized {
+            sf.from = sf.last
+            sf.moving = now
+        }
+    }
+    if held { sf.moving = 0 }
+    let running = sf.moving != 0
+    if running {
+        let at = eased(now - sf.moving, TRAVEL_MS)
+        // It was told a size it may not have drawn yet: that is where it is heading.
+        let goal = if sf.sent_width != 0 && (sf.waiting || kind != 0) { Area { x: sf.x, y: sf.y, width: sf.sent_width, height: sf.sent_height } } else { place }
+        sf.drawn = between(sf.from, goal, at)
+        if at == 256 {
+            sf.moving = 0
+            sf.drawn = Area { x: 0, y: 0, width: 0, height: 0 }
+        }
+    }
+    sf.last = if sf.drawn.width != 0 { sf.drawn } else { place }
+    if sf.shade < 256 {
+        sf.drawn = if sf.fading { between(sf.last, dock_spot(screen_width, screen_height), 256 - sf.shade) } else { scaled_down(sf.last, BORN + (256 - BORN) * sf.shade / 256) }
+    }
+    running
+}
+
+/// How something that is half there is drawn: moved by (`x`, `y`), or smaller.
+@derive(Copy)
+struct Entry { x: i32 = 0, y: i32 = 0, scale: u32 = 256, under_bar: bool = false }
+
+/// Menus drop from what they hang from, panels from the bar or the edge they are on,
+/// notifications come in from the right and what floats in the middle grows there.
+fn entry_of(sf: Surface) -> Entry {
+    if sf.shade >= 256 { return Entry {} }
+    let left = 256 - sf.shade
+    let way = (left * SLIDE / 256).to_i32()
+    if sf.popup != 0 { return Entry { y: -way } }
+    let top = has(sf.anchor, TOP)
+    let bottom = has(sf.anchor, BOTTOM)
+    // Panels say they are panels; whatever else sits in the top right corner is a note.
+    if top && !bottom && has(sf.anchor, RIGHT) && !has(sf.anchor, LEFT) && !sf.flyout {
+        return Entry { x: (left * (sf.width + sf.margin_right) / 256).to_i32() }
+    }
+    if top && !bottom { return Entry { y: -way, under_bar: true } }
+    if bottom && !top { return Entry { y: way } }
+    Entry { scale: BORN + (256 - BORN) * sf.shade / 256 }
+}
+
+fn animate_all(mut clients: Vec<Client>, seat: Seat, now: u64) -> bool {
     let running = false
     for c in mut clients {
         for sf in mut c.surfaces {
             if animate(mut sf, now) { running = true }
+            let held = seat.drag.mode != 0 && seat.drag.target.client == c.id && seat.drag.target.surface == sf.id
+            if travel(mut sf, now, seat.width, seat.height, held) { running = true }
         }
     }
     running
@@ -59,11 +142,51 @@ fn animate_all(mut clients: Vec<Client>, now: u64) -> bool {
 test "a window fades in, and out when minimized" {
     let sf = Surface { id: 1, toplevel: 2, mapped: true, frames: [], pixels: [] }
     assert animate(mut sf, 1000) && sf.shade == 0
-    assert animate(mut sf, 1070) && sf.shade > 128 && sf.shade < 256
-    assert animate(mut sf, 1200) && sf.shade == 256
-    assert !animate(mut sf, 1300)
+    assert animate(mut sf, 1100) && sf.shade > 128 && sf.shade < 256
+    assert animate(mut sf, 1300) && sf.shade == 256
+    assert !animate(mut sf, 1400)
     sf.minimized = true
     assert animate(mut sf, 2000) && sf.fading && sf.shade == 256
-    assert animate(mut sf, 2200) && !sf.fading
-    assert !animate(mut sf, 2300)
+    assert animate(mut sf, 2400) && !sf.fading
+    assert !animate(mut sf, 2500)
+}
+
+test "a window travels to where it is snapped, unless the pointer holds it" {
+    let sf = Surface { id: 1, toplevel: 2, mapped: true, x: 100, y: 100, width: 200, height: 100, sent_width: 200, sent_height: 100, frames: [], pixels: [] }
+    assert !travel(mut sf, 1000, 960, 540, false) && sf.drawn.width == 0
+    sf.x = 0
+    sf.sent_width = 480
+    sf.sent_states = 2
+    sf.snap = LEFT
+    assert travel(mut sf, 2000, 960, 540, false) && sf.drawn.x == 100 && sf.drawn.width == 200
+    assert travel(mut sf, 2090, 960, 540, false) && sf.drawn.width > 340 && sf.drawn.width < 480
+    assert travel(mut sf, 2400, 960, 540, false) && sf.drawn.width == 0
+    assert !travel(mut sf, 2500, 960, 540, false)
+    sf.sent_states = 0
+    sf.snap = 0
+    assert !travel(mut sf, 3000, 960, 540, true) && sf.drawn.width == 0
+}
+
+test "a window grows as it appears and shrinks to the bottom when minimized" {
+    let sf = Surface { id: 1, toplevel: 2, mapped: true, x: 100, y: 100, width: 200, height: 100, sent_width: 200, sent_height: 100, shade: 0, frames: [], pixels: [] }
+    let _ = travel(mut sf, 1000, 960, 540, false)
+    assert sf.drawn.width < 180 && sf.drawn.width > 150 && sf.drawn.x > 110
+    sf.minimized = true
+    sf.fading = true
+    sf.shade = 16
+    let _ = travel(mut sf, 2000, 960, 540, false)
+    assert sf.drawn.width < 120 && sf.drawn.y > 450
+}
+
+test "each panel comes in from where it is" {
+    let note = Surface { id: 1, role: 2, layer: 3, anchor: TOP + RIGHT, width: 360, margin_right: 8, shade: 0, frames: [], pixels: [] }
+    assert entry_of(note).x == 368 && entry_of(note).y == 0
+    let panel = Surface { id: 2, role: 2, layer: 3, anchor: TOP + RIGHT, flyout: true, width: 340, shade: 0, frames: [], pixels: [] }
+    assert entry_of(panel).y < 0 && entry_of(panel).x == 0 && entry_of(panel).under_bar
+    let menu = Surface { id: 3, popup: 9, shade: 128, frames: [], pixels: [] }
+    assert entry_of(menu).y < 0 && !entry_of(menu).under_bar
+    let middle = Surface { id: 4, role: 2, layer: 3, shade: 0, frames: [], pixels: [] }
+    assert entry_of(middle).scale == BORN && entry_of(middle).y == 0
+    middle.shade = 256
+    assert entry_of(middle).scale == 256
 }

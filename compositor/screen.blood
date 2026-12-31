@@ -21,6 +21,13 @@ struct Surface {
     /// The sides of the screen it is snapped to, 0 for none; the float fields keep the size
     /// it goes back to, as when maximized.
     snap: u32 = 0
+    /// Travelling to a new place: where its content is drawn this frame (empty when that is
+    /// where it is), where it set off from and when, where it was last drawn and its `shape`.
+    drawn: Area = Area { x: 0, y: 0, width: 0, height: 0 }
+    from: Area = Area { x: 0, y: 0, width: 0, height: 0 }
+    moving: u64 = 0
+    last: Area = Area { x: 0, y: 0, width: 0, height: 0 }
+    shape: u32 = 0
     /// Belongs to another window, so it does not take the app's remembered place.
     dialog: bool = false
     /// The user changed its place or size since it was last written down.
@@ -112,9 +119,8 @@ struct Screen {
     width: u32
     height: u32
     clip: Area = Area { x: 0, y: 0, width: 65535, height: 65535 }
-    /// While something appears or leaves: how solid it is, out of 256, and how far down.
+    /// While something appears or leaves: how solid it is, out of 256.
     alpha: u32 = 256
-    down: u32 = 0
 }
 
 /// A rectangle on the screen.
@@ -356,6 +362,56 @@ fn view_size(sf: Surface) -> (u32, u32) {
     (width, height)
 }
 
+/// Where a window's content is on screen this frame.
+fn drawn_area(sf: Surface) -> Area {
+    if sf.drawn.width != 0 { return sf.drawn }
+    let (width, height) = view_size(sf)
+    Area { x: sf.x, y: sf.y, width: width, height: height }
+}
+
+/// The part of its pixels that is the window: what the app drew, without its shadow.
+fn content_of(sf: Surface) -> Area {
+    let width = if sf.geometry_width > 0 { sf.geometry_width } else { sf.width }
+    let height = if sf.geometry_height > 0 { sf.geometry_height } else { sf.height }
+    Area { x: sf.geometry_x, y: sf.geometry_y, width: min(width, less(sf.width, sf.geometry_x)), height: min(height, less(sf.height, sf.geometry_y)) }
+}
+
+/// Copies `from`, a part of the surface, into `to`, stretched or shrunk to fit.
+fn paint_scaled(sf: Surface, from: Area, to: Area, screen: Screen) needs { Sys, std.Unsafe } {
+    let part = visible_part(screen, to)
+    if part.width == 0 || part.height == 0 || from.width == 0 || from.height == 0 { return }
+    let pixels: [u32] = sf.pixels.view_of()
+    let skip_clear = sf.role != 0 && sf.see_through
+    // Where to read for each column, in 16.16 steps, then row by row.
+    let step_x = from.width.to_u64() * 65536 / to.width.to_u64()
+    let step_y = from.height.to_u64() * 65536 / to.height.to_u64()
+    let columns: Vec<u64> = []
+    let line: Vec<u32> = []
+    for x in 0..part.width.to_u64() {
+        columns.push(from.x.to_u64() + ((part.x - to.x).to_u64() + x) * step_x / 65536)
+        line.push(0)
+    }
+    let built = from.y.to_u64() + from.height.to_u64()
+    for y in 0..part.height {
+        let source = from.y.to_u64() + (part.y + y - to.y).to_u64() * step_y / 65536
+        // Stretched rows repeat.
+        if source != built {
+            let start = source * sf.width.to_u64()
+            for x in 0..line.len() { line[x] = pixels[start + columns[x]] }
+            built = source
+        }
+        let row = ((part.y + y) * screen.width + part.x).to_u64()
+        if screen.alpha >= 256 && !skip_clear {
+            let _ = Sys.copy_words(screen.pixels + row * 4, line.view_of())
+        } else {
+            for x in 0..line.len() {
+                if skip_clear && line[x] < 0x01000000 { continue }
+                set_pixel(screen, row + x, line[x], screen.alpha)
+            }
+        }
+    }
+}
+
 /// The windows on screen, the one at the back first.
 fn stacked(clients: Vec<Client>) -> Vec<Target> {
     let levels: Vec<u32> = []
@@ -401,7 +457,7 @@ fn contains(a: Area, b: Area) -> bool {
 }
 
 /// The frame of a window, everything in it but the app's own area.
-fn paint_frame(sf: Surface, area: Area, focused: bool, screen: Screen) needs { Sys, std.Unsafe } {
+fn paint_frame(sf: Surface, area: Area, focused: bool, hover: u32, screen: Screen) needs { Sys, std.Unsafe } {
     let title: u32 = if sf.decorated { TITLE } else { 0 }
     let frame = Area { x: less(area.x, BORDER), y: less(area.y, title + BORDER), width: area.width + BORDER * 2, height: area.height + title + BORDER * 2 }
     let edge = if focused { EDGE } else { UNFOCUSED }
@@ -416,14 +472,21 @@ fn paint_frame(sf: Surface, area: Area, focused: bool, screen: Screen) needs { S
     fill(screen, Area { x: frame.x, y: area.y, width: less(area.x, frame.x), height: area.height }, edge)
     fill(screen, Area { x: area.x + area.width, y: area.y, width: BORDER, height: area.height }, edge)
     fill(screen, Area { x: frame.x, y: area.y + area.height, width: frame.width, height: BORDER }, edge)
-    if sf.decorated { draw_title(sf, area.width, focused, screen) }
+    if sf.decorated { draw_title(sf, area, focused, hover, screen) }
 }
 
-fn paint_window(sf: Surface, focused: bool, screen: Screen) needs { Sys, std.Unsafe } {
-    let (width, height) = view_size(sf)
-    let area = Area { x: sf.x, y: sf.y, width: width, height: height }
+fn paint_window(sf: Surface, focused: bool, hover: u32, screen: Screen) needs { Sys, std.Unsafe } {
+    let area = drawn_area(sf)
+    let (width, height) = (area.width, area.height)
     // Most redraws are inside the app's area: the frame and title are not touched then.
-    if screen.down > 0 || !contains(area, screen.clip) { paint_frame(sf, area, focused, screen) }
+    if !contains(area, screen.clip) { paint_frame(sf, area, focused, hover, screen) }
+    // On its way somewhere: what the app last drew, at the size it is passing through.
+    if sf.drawn.width != 0 {
+        let content = content_of(sf)
+        if content.width == 0 || content.height == 0 { fill(screen, area, BACKGROUND) }
+        paint_scaled(sf, content, area, screen)
+        return
+    }
     // The background shows only where the app drew less than the window.
     let wide = min(width, less(sf.width, sf.geometry_x))
     let tall = min(height, less(sf.height, sf.geometry_y))
@@ -453,10 +516,9 @@ fn mix(under: u32, over: u32, alpha: u32) -> u32 {
     0xff000000 | red_blue | green
 }
 
-/// The part of `area`, moved `down`, that may be painted.
+/// The part of `area` that may be painted.
 fn visible_part(screen: Screen, area: Area) -> Area {
-    let moved = Area { x: area.x, y: area.y + screen.down, width: area.width, height: area.height }
-    overlap(overlap(moved, screen.clip), Area { x: 0, y: 0, width: screen.width, height: screen.height })
+    overlap(overlap(area, screen.clip), Area { x: 0, y: 0, width: screen.width, height: screen.height })
 }
 
 fn set_pixel(screen: Screen, at: u64, color: u32, alpha: u32) needs { Sys, std.Unsafe } {
@@ -498,7 +560,7 @@ fn paint(sf: Surface, area: Area, from_x: u32, from_y: u32, screen: Screen) need
     let pixels: [u32] = sf.pixels.view_of()
     for y in 0..part.height {
         let row = ((part.y + y) * screen.width + part.x).to_u64()
-        let from = ((from_y + part.y - screen.down - area.y + y) * sf.width + from_x + part.x - area.x).to_u64()
+        let from = ((from_y + part.y - area.y + y) * sf.width + from_x + part.x - area.x).to_u64()
         let line = pixels[from..from + part.width.to_u64()]
         if screen.alpha >= 256 && !skip_clear {
             let _ = Sys.copy_words(screen.pixels + row * 4, line)

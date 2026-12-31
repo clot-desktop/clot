@@ -506,6 +506,24 @@ fn make_keymap(mut seat: Seat) -> u64 needs { Sys, Xkb, std.Unsafe } {
     Xkb.state(keymap)
 }
 
+/// Animations so far and the one going on: the log says how smoothly each went.
+@derive(Copy)
+struct Motion { since: u64 = 0, frames: u32 = 0, told: u32 = 0 }
+
+/// Enough to judge by without filling the log.
+const MOTIONS_TOLD: u32 = 60
+
+fn note_motion(mut motion: Motion, moving: bool, now: u64) needs { std.sys.Stdio } {
+    if moving && motion.since == 0 {
+        motion.since = now
+        motion.frames = 0
+    } else if !moving && motion.since != 0 {
+        if motion.told < MOTIONS_TOLD { std.sys.Stdio.eprintln("motion: ${motion.frames} frames in ${now - motion.since} ms") }
+        motion.told += 1
+        motion.since = 0
+    }
+}
+
 fn serve_screen(path: str, screenshot: str, seconds: u32, speeds: (u32, u32)) -> u8 needs { Sys, Gl, Bus, Xkb, std.Unsafe, std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process  } fails { std.sys.IoError, std.os.Errno } {
     if seconds > 0 { let _ = Sys.alarm(seconds) }
     let .Some(login) = connect() else { return 1 }
@@ -603,6 +621,7 @@ fn serve_screen(path: str, screenshot: str, seconds: u32, speeds: (u32, u32)) ->
     let changed = true
     let everything = true
     let meter = Meter {}
+    let motion = Motion {}
     let clock = zeroed(4)
     let flip_request = zeroed(6)
     let flip_report = zeroed(16)
@@ -635,9 +654,10 @@ fn serve_screen(path: str, screenshot: str, seconds: u32, speeds: (u32, u32)) ->
         deliver(mut d)
         if view.pending && now_us(clock) >= view.since + FLIP_TIMEOUT_US { view.pending = false }
         let now = now_ms(mut d)
-        let moving = animate_all(mut d.clients, now)
+        let moving = animate_all(mut d.clients, d.seat, now)
         if animate_preview(mut d.preview, d.clients, d.seat, now) { moving = true }
         if moving { changed = true }
+        note_motion(mut motion, moving, now)
         // While a frame waits for the refresh, changes pile up and go out in the next one.
         if changed && visible && !view.pending {
             let started = now_us(clock)
@@ -652,6 +672,7 @@ fn serve_screen(path: str, screenshot: str, seconds: u32, speeds: (u32, u32)) ->
                 }
                 view.since = now_us(clock)
                 meter.frames += 1
+                if motion.since != 0 { motion.frames += 1 }
                 meter.draw += drawn - started
                 meter.present += view.since - drawn
                 if meter.frames >= METER_FRAMES { report(mut meter, d.seat.keys_down.len(), d.seat.depressed) }

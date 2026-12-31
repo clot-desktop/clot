@@ -223,7 +223,7 @@ fn animate_preview(mut preview: Preview, clients: Vec<Client>, seat: Seat, now: 
         preview = Preview { hint: seat.hint, from: from, to: to, area: from, since: now }
     }
     if preview.since == 0 { return false }
-    let at = eased(now - preview.since)
+    let at = eased(now - preview.since, TRAVEL_MS)
     preview.area = between(preview.from, preview.to, at)
     if at == 256 { preview.since = 0 }
     // One more round draws the last step.

@@ -41,8 +41,11 @@ by how much it shows in daily use. It all targets Clot's own compositor.
       away gives back its former size
 - [ ] Workspaces (Super+1 to 4) and show the desktop
 - [ ] A new start menu, as in [DESIGN.md](DESIGN.md)
-- [ ] More life: windows that move to where they snap, maximize or minimize, menus and
-      notifications that slide in, and a response to the pointer on everything clickable
+- [x] Windows that travel to where they snap or maximize, grow as they open and shrink down
+      when minimized; title bar buttons that answer the pointer
+- [x] Menus and panels that drop from where they belong, and notifications that slide in
+      from the side
+- [ ] Windows that fade out on closing, and a response to the pointer on the bar and the dock
 
 ## 5. Screens, scaling and keyboard
 

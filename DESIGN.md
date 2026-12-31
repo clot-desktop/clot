@@ -105,10 +105,11 @@ Things move from where they were to where they go, so the eye can follow.
 | What | How | Time (ms) |
 |---|---|---|
 | Hover and press | color eases; a press shrinks a little | 80 |
-| Window opens or closes | fades and grows from 96% | 160 |
-| Snap, maximize, restore | slides and resizes to the new place | 180 |
-| Minimize | shrinks into its place on the dock | 200 |
-| Menus and panels | slide 8 px from their button while fading in | 140 |
+| Window opens or closes | fades and grows from 80% | 240 |
+| Snap, maximize, restore | slides and resizes to the new place | 300 |
+| Minimize | shrinks into its place on the dock | 300 |
+| Menus and panels | drop 24 px from the bar or their button while fading in | 240 |
+| Panels in the middle | grow from 80% | 240 |
 | Notifications | slide in from the right | 200 |
 | Workspaces | slide sideways | 220 |
 

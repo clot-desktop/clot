@@ -41,6 +41,9 @@ struct Seat {
     drag: Drag = Drag {}
     /// Between the snapped windows.
     split: Split = Split {}
+    /// The title bar button under the pointer, and whose.
+    hover: Target = Target { client: 0, surface: 0 }
+    hover_part: u32 = 0
     /// Where the window being dragged would land if let go now.
     hint: u32 = 0
     /// Buttons held down on an app: it keeps the pointer until they are all let go.
@@ -434,6 +437,15 @@ fn pointer_moved(mut clients: Vec<Client>, mut seat: Seat) {
     if seat.drag.mode != 0 {
         drag_to(mut clients, mut seat)
         return
+    }
+    let (over, part) = window_at(clients, seat.x / 256, seat.y / 256)
+    let button = part == MAXIMIZE || part == CLOSE || part == HIDE
+    let hover = if button { over } else { Target { client: 0, surface: 0 } }
+    let hover_part = if button { part } else { 0 }
+    if hover != seat.hover || hover_part != seat.hover_part {
+        seat.hover = hover
+        seat.hover_part = hover_part
+        seat.dirty = true
     }
     let target = if seat.held > 0 && seat.pointer.client != 0 { seat.pointer } else { surface_at(clients, seat.x / 256, seat.y / 256) }
     let changed = target != seat.pointer

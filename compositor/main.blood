@@ -298,7 +298,7 @@ fn serve(host_path: str, path: str, screenshot: str, click: str, debug: bool) ne
         run_asked(mut d, path)
         if d.seat.leaving { break }
         let now = now_ms(mut d)
-        let moving = animate_all(mut d.clients, now)
+        let moving = animate_all(mut d.clients, d.seat, now)
         if animate_preview(mut d.preview, d.clients, d.seat, now) { moving = true }
         if moving { changed = true }
         if changed && free_buffer(host) is .Some(i) {

@@ -29,6 +29,10 @@ struct Item {
     /// The title bar's text, boiled down to a number: text cannot sit in a copied value.
     title: u64 = 0
     shade: u32 = 256
+    /// The part of the surface stretched into `area`; empty when drawn as it is.
+    source: Area = Area { x: 0, y: 0, width: 0, height: 0 }
+    /// The title bar button under the pointer.
+    hover: u32 = 0
     /// Where it hides whatever is under it.
     cover: Area = Area { x: 0, y: 0, width: 0, height: 0 }
 }
@@ -110,14 +114,42 @@ fn add_children(mut items: Vec<Item>, c: Client, parent: u32, left: i32, top: i3
     }
 }
 
-fn add_layer(mut items: Vec<Item>, clients: Vec<Client>, layer: u32) {
+/// The same for a window drawn at another size: they were made for a window of `view`
+/// pixels, which now goes into `to`.
+fn add_scaled_children(mut items: Vec<Item>, c: Client, parent: u32, left: i32, top: i32, view: Area, to: Area) {
+    for sf in c.surfaces {
+        if sf.sub == 0 || sf.sub_parent != parent || !sf.mapped { continue }
+        let x = left + signed(sf.sub_x)
+        let y = top + signed(sf.sub_y)
+        let part = placed(x, y, sf.width, sf.height, Area { x: 0, y: 0, width: view.width, height: view.height })
+        if !is_empty(part) {
+            let area = Area { x: to.x + part.x * to.width / view.width, y: to.y + part.y * to.height / view.height, width: part.width * to.width / view.width, height: part.height * to.height / view.height }
+            let source = Area { x: (part.x.to_i32() - x).to_u32(), y: (part.y.to_i32() - y).to_u32(), width: part.width, height: part.height }
+            items.push(Item { client: c.id, surface: sf.id, kind: CHILD, area: area, left: area.x.to_i32(), top: area.y.to_i32(), source: source })
+        }
+        add_scaled_children(mut items, c, sf.id, x, y, view, to)
+    }
+}
+
+/// `floor` is where the space below the bar begins: what drops from it shows only there.
+fn add_layer(mut items: Vec<Item>, clients: Vec<Client>, layer: u32, floor: u32) {
     for c in clients {
         for sf in c.surfaces {
-            if sf.mapped && sf.role != 0 && sf.layer == layer {
-                let area = Area { x: sf.x, y: sf.y, width: sf.width, height: sf.height }
-                items.push(Item { client: c.id, surface: sf.id, kind: PLANE, area: area, left: sf.x.to_i32(), top: sf.y.to_i32(), shade: sf.shade })
-                add_children(mut items, c, sf.id, sf.x.to_i32(), sf.y.to_i32(), area)
+            if !sf.mapped || sf.role == 0 || sf.layer != layer { continue }
+            let entry = entry_of(sf)
+            if entry.scale < 256 {
+                let area = scaled_down(Area { x: sf.x, y: sf.y, width: sf.width, height: sf.height }, entry.scale)
+                let source = Area { x: 0, y: 0, width: sf.width, height: sf.height }
+                items.push(Item { client: c.id, surface: sf.id, kind: PLANE, area: area, left: area.x.to_i32(), top: area.y.to_i32(), shade: sf.shade, source: source })
+                add_scaled_children(mut items, c, sf.id, 0, 0, source, area)
+                continue
             }
+            let left = sf.x.to_i32() + entry.x
+            let top = sf.y.to_i32() + entry.y
+            let clip = Area { x: 0, y: if entry.under_bar { floor } else { 0 }, width: 65535, height: 65535 }
+            let area = placed(left, top, sf.width, sf.height, clip)
+            items.push(Item { client: c.id, surface: sf.id, kind: PLANE, area: area, left: left, top: top, shade: sf.shade })
+            add_children(mut items, c, sf.id, left, top, area)
         }
     }
 }
@@ -125,35 +157,46 @@ fn add_layer(mut items: Vec<Item>, clients: Vec<Client>, layer: u32) {
 /// Everything to paint, the one at the back first.
 fn scene_of(clients: Vec<Client>, focused: Target) -> Vec<Item> {
     let items: Vec<Item> = []
-    add_layer(mut items, clients, 0)
+    let floor = reserved_height(clients, false)
+    add_layer(mut items, clients, 0, floor)
     for window in stacked(clients) {
         for c in clients {
             if c.id != window.client { continue }
             for sf in c.surfaces {
                 if sf.id != window.surface { continue }
-                let (width, height) = view_size(sf)
+                let shown = drawn_area(sf)
                 let title: u32 = if sf.decorated { TITLE } else { 0 }
-                let frame = Area { x: less(sf.x, BORDER), y: less(sf.y, title + BORDER), width: width + BORDER * 2, height: height + title + BORDER * 2 }
+                let frame = Area { x: less(shown.x, BORDER), y: less(shown.y, title + BORDER), width: shown.width + BORDER * 2, height: shown.height + title + BORDER * 2 }
                 let left = sf.x.to_i32() - sf.geometry_x.to_i32()
                 let top = sf.y.to_i32() - sf.geometry_y.to_i32()
                 items.push(Item { client: c.id, surface: sf.id, kind: WINDOW_ITEM, area: frame, left: left, top: top, focused: focused == window, filled: sf.sent_states >= 2, title: fingerprint(sf.title), shade: sf.shade })
                 let first = items.len()
-                add_children(mut items, c, sf.id, left, top, Area { x: sf.x, y: sf.y, width: width, height: height })
+                if sf.drawn.width == 0 {
+                    add_children(mut items, c, sf.id, left, top, shown)
+                } else {
+                    let view = content_of(sf)
+                    if view.width > 0 && view.height > 0 {
+                        add_scaled_children(mut items, c, sf.id, -(sf.geometry_x.to_i32()), -(sf.geometry_y.to_i32()), view, shown)
+                    }
+                }
                 // What sits on a window comes and goes with it.
                 for i in first..items.len() { items[i].shade = sf.shade }
             }
         }
     }
-    for layer in 1..LAYERS { add_layer(mut items, clients, layer) }
+    for layer in 1..LAYERS { add_layer(mut items, clients, layer, floor) }
     // Menus on top of everything.
     for popup in popups(clients) {
         for c in clients {
             if c.id != popup.client { continue }
             for sf in c.surfaces {
                 if sf.id != popup.surface { continue }
-                let area = Area { x: sf.x, y: sf.y, width: sf.sent_width, height: sf.sent_height }
-                let left = sf.x.to_i32() - sf.geometry_x.to_i32()
-                let top = sf.y.to_i32() - sf.geometry_y.to_i32()
+                let drop = entry_of(sf)
+                let at_x = sf.x.to_i32() + drop.x
+                let at_y = sf.y.to_i32() + drop.y
+                let area = placed(at_x, at_y, sf.sent_width, sf.sent_height, Area { x: 0, y: 0, width: 65535, height: 65535 })
+                let left = at_x - sf.geometry_x.to_i32()
+                let top = at_y - sf.geometry_y.to_i32()
                 items.push(Item { client: c.id, surface: sf.id, kind: MENU, area: area, left: left, top: top, shade: sf.shade })
                 let first = items.len()
                 add_children(mut items, c, sf.id, left, top, area)
@@ -164,14 +207,9 @@ fn scene_of(clients: Vec<Client>, focused: Target) -> Vec<Item> {
     items
 }
 
-/// How far below its place something that is half there is drawn.
-fn sunk(shade: u32) -> u32 {
-    (256 - shade) * SINK / 256
-}
-
-/// The part of the screen an item paints now, counting that it may be drawn lower.
+/// The part of the screen an item paints.
 fn reach(item: Item) -> Area {
-    Area { x: item.area.x, y: item.area.y, width: item.area.width, height: item.area.height + sunk(item.shade) }
+    item.area
 }
 
 /// Only what is fully there hides anything.
@@ -181,11 +219,9 @@ fn cover_of(clients: Vec<Client>, item: Item) -> Area {
         if c.id != item.client { continue }
         for sf in c.surfaces {
             if sf.id != item.surface { continue }
-            if item.kind == WINDOW_ITEM {
-                // The app's area always gets painted whole, its frame does not.
-                let (width, height) = view_size(sf)
-                return Area { x: sf.x, y: sf.y, width: width, height: height }
-            }
+            // The app's area always gets painted whole, its frame does not.
+            if item.kind == WINDOW_ITEM { return drawn_area(sf) }
+            if item.source.width != 0 { return nothing() }
             if item.kind == MENU { return hides(sf, item.area, sf.geometry_x, sf.geometry_y) }
             return hides(sf, item.area, (item.area.x.to_i32() - item.left).to_u32(), (item.area.y.to_i32() - item.top).to_u32())
         }
@@ -194,7 +230,7 @@ fn cover_of(clients: Vec<Client>, item: Item) -> Area {
 }
 
 fn draw_item(clients: Vec<Client>, item: Item, whole: Screen) needs { Sys, std.Unsafe } {
-    let screen = Screen { pixels: whole.pixels, width: whole.width, height: whole.height, clip: whole.clip, alpha: item.shade, down: sunk(item.shade) }
+    let screen = Screen { pixels: whole.pixels, width: whole.width, height: whole.height, clip: whole.clip, alpha: item.shade }
     if item.kind == OUTLINE {
         paint_preview(item.area, screen)
         return
@@ -204,9 +240,9 @@ fn draw_item(clients: Vec<Client>, item: Item, whole: Screen) needs { Sys, std.U
         for sf in c.surfaces {
             if sf.id != item.surface { continue }
             if item.kind == WINDOW_ITEM {
-                paint_window(sf, item.focused, screen)
-            } else if item.kind == MENU {
-                paint(sf, item.area, sf.geometry_x, sf.geometry_y, screen)
+                paint_window(sf, item.focused, item.hover, screen)
+            } else if item.source.width != 0 {
+                paint_scaled(sf, item.source, item.area, screen)
             } else {
                 let from_x = (item.area.x.to_i32() - item.left).to_u32()
                 let from_y = (item.area.y.to_i32() - item.top).to_u32()
@@ -267,7 +303,7 @@ fn compose(clients: Vec<Client>, scene: Vec<Item>, screen: Screen) needs { Sys, 
 
 /// Painted the same way at the same place. What it shows is told apart by its damage.
 fn same_item(a: Item, b: Item) -> bool {
-    a.client == b.client && a.surface == b.surface && a.kind == b.kind && a.area.x == b.area.x && a.area.y == b.area.y && a.area.width == b.area.width && a.area.height == b.area.height && a.left == b.left && a.top == b.top && a.focused == b.focused && a.filled == b.filled && a.title == b.title && a.shade == b.shade
+    a.client == b.client && a.surface == b.surface && a.kind == b.kind && a.area.x == b.area.x && a.area.y == b.area.y && a.area.width == b.area.width && a.area.height == b.area.height && a.left == b.left && a.top == b.top && a.focused == b.focused && a.filled == b.filled && a.title == b.title && a.shade == b.shade && a.hover == b.hover && a.source.x == b.source.x && a.source.y == b.source.y && a.source.width == b.source.width && a.source.height == b.source.height
 }
 
 /// What the app drew into a surface since the last frame, on the screen.
@@ -277,6 +313,8 @@ fn drawn_into(clients: Vec<Client>, item: Item) -> Area {
         if c.id != item.client { continue }
         for sf in c.surfaces {
             if sf.id != item.surface || is_empty(sf.changed) { continue }
+            // Stretched, a change lands somewhere in it.
+            if item.source.width != 0 || (item.kind == WINDOW_ITEM && sf.drawn.width != 0) { return item.area }
             let x = item.left + sf.changed.x.to_i32()
             let y = item.top + sf.changed.y.to_i32()
             found = placed(x, y, sf.changed.width, sf.changed.height, item.area)
@@ -310,6 +348,9 @@ fn redraw(mut d: Desktop, screen: Screen, all: bool) -> Vec<Area> needs { Sys, s
     // Over the windows: the one being dragged is often bigger than where it would land.
     let outline = d.preview.area
     if d.preview.hint != 0 { scene.push(Item { client: 0, surface: 0, kind: OUTLINE, area: outline, left: outline.x.to_i32(), top: outline.y.to_i32() }) }
+    for i in 0..scene.len() {
+        if scene[i].kind == WINDOW_ITEM && scene[i].client == d.seat.hover.client && scene[i].surface == d.seat.hover.surface { scene[i].hover = d.seat.hover_part }
+    }
     for i in 0..scene.len() { scene[i].cover = cover_of(d.clients, scene[i]) }
     let bounds = Area { x: 0, y: 0, width: screen.width, height: screen.height }
     let rects: Vec<Area> = []

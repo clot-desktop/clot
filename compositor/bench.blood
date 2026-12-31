@@ -44,6 +44,7 @@ fn change(mut d: Desktop, what: u32, n: u64) {
             if what == 2 { sf.changed = Area { x: 0, y: 0, width: 1200, height: 800 } }
             if what == 3 { sf.x = 500 + (n % 2).to_u32() * 8 }
             if what == 4 { sf.shade = 100 + (n % 2).to_u32() * 50 }
+            if what == 5 { sf.drawn = Area { x: 200, y: 200, width: 1400 + (n % 2).to_u32() * 8, height: 800 } }
         }
     }
 }
@@ -80,6 +81,7 @@ fn bench() needs { Sys, std.Unsafe, std.sys.Stdio } {
     measure(mut d, 2, screen, clock, "a window redraws itself")
     measure(mut d, 3, screen, clock, "dragging a window")
     measure(mut d, 4, screen, clock, "fading a window")
+    measure(mut d, 5, screen, clock, "a window on its way")
 
     // Taking in what an app drew.
     let source = Sys.malloc(1200 * 800 * 4)

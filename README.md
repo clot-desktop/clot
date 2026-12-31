@@ -128,7 +128,7 @@ and paste between its own apps and the task bar work.
 
 | | |
 |---|---|
-| Look | smoothed title bars with round corners; windows and menus fade in and out |
+| Look | smoothed title bars with round corners; windows travel, grow and shrink as they move, open and minimize |
 | Move a window | drag its title bar, or <kbd>Alt</kbd> + left drag |
 | Resize it | drag an edge or corner, or <kbd>Alt</kbd> + right drag |
 | Minimize, maximize, close | the title bar buttons; dragging a maximized window restores it |

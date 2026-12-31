@@ -187,11 +187,16 @@ which produces an `EVENT_TICK`.
 
 ## Text and animation
 
+- A window on its way is painted stretched: `Surface.drawn` says where this frame, and its
+  sub-surfaces are scaled with it (Firefox draws everything on one). Clicks use the final
+  place. To screenshot a movement, make `TRAVEL_MS` huge for one build.
 - `compositor/font.blood` is Noto Sans (SIL OFL) pre-rendered to coverage values by a small
   pangocairo program, so the compositor needs no font library. Characters are `u32` there:
   `char` is not a type.
 - Animations live in `compositor/animate.blood`. A surface's `shade` must be in its damage
-  `Item`, and what it may cover is `reach(item)`, lower than its place while it rises.
+  `Item`, and its `area` must be where it is drawn that frame, which `entry_of` may move.
+- To capture a panel arriving, make `ANIMATION_MS` huge for one build. A notification lasts
+  five seconds, so take the screenshot before that.
 
 ## Apps with their own title bar
 

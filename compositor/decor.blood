@@ -7,6 +7,9 @@ const BAR_COLOR: u32 = 0x202024
 const BAR_IDLE: u32 = 0x161618
 const BUTTON_COLOR: u32 = 0x3a3a40
 const BUTTON_IDLE: u32 = 0x29292d
+/// Under the pointer.
+const BUTTON_HOVER: u32 = 0x5a5a64
+const CLOSE_HOVER: u32 = 0xff4258
 const CORNER: u32 = 10
 const TEXT: u32 = 0xf2f2f2
 const DIM_TEXT: u32 = 0x76767c
@@ -104,15 +107,16 @@ fn disc(screen: Screen, x: u32, y: u32, r: u32, color: u32) needs { Sys, std.Uns
 
 /// The title bar sits on top of the window's own area: the name in the middle, three round
 /// buttons on the right.
-fn draw_title(sf: Surface, width: u32, focused: bool, screen: Screen) needs { Sys, std.Unsafe } {
-    let top = less(sf.y, TITLE)
+fn draw_title(sf: Surface, area: Area, focused: bool, hover: u32, screen: Screen) needs { Sys, std.Unsafe } {
+    let width = area.width
+    let top = less(area.y, TITLE)
     let color = if focused { TEXT } else { DIM_TEXT }
-    let buttons = less(sf.x + width, BUTTON_WIDTH * 3)
-    let room = less(buttons, sf.x + 12)
+    let buttons = less(area.x + width, BUTTON_WIDTH * 3)
+    let room = less(buttons, area.x + 12)
     let wide = text_width(sf.title)
     // Centered on the window, unless that would run into the buttons.
-    let centered = sf.x + less(width, wide) / 2
-    let at = if centered + wide < buttons { centered } else { sf.x + 12 + less(room, wide) }
+    let centered = area.x + less(width, wide) / 2
+    let at = if centered + wide < buttons { centered } else { area.x + 12 + less(room, wide) }
     draw_text(screen, at, top + (TITLE - LINE) / 2, buttons, sf.title, color)
 
     let middle = top + TITLE / 2
@@ -120,12 +124,14 @@ fn draw_title(sf: Surface, width: u32, focused: bool, screen: Screen) needs { Sy
     let hide = buttons + BUTTON_WIDTH / 2
     let grow = hide + BUTTON_WIDTH
     let close = grow + BUTTON_WIDTH
-    disc(screen, hide, middle, 9, round)
-    disc(screen, grow, middle, 9, round)
-    disc(screen, close, middle, 9, if focused { FOCUSED } else { BUTTON_IDLE })
+    let under_hide = if hover == HIDE { BUTTON_HOVER } else { round }
+    let under_grow = if hover == MAXIMIZE { BUTTON_HOVER } else { round }
+    disc(screen, hide, middle, if hover == HIDE { 10 } else { 9 }, under_hide)
+    disc(screen, grow, middle, if hover == MAXIMIZE { 10 } else { 9 }, under_grow)
+    disc(screen, close, middle, if hover == CLOSE { 10 } else { 9 }, if hover == CLOSE { CLOSE_HOVER } else if focused { FOCUSED } else { BUTTON_IDLE })
     fill(screen, Area { x: less(hide, 4), y: middle + 2, width: 8, height: 2 }, color)
     fill(screen, Area { x: less(grow, 4), y: less(middle, 4), width: 8, height: 8 }, color)
-    fill(screen, Area { x: less(grow, 3), y: less(middle, 3), width: 6, height: 6 }, round)
+    fill(screen, Area { x: less(grow, 3), y: less(middle, 3), width: 6, height: 6 }, under_grow)
     for i in 0u32..8 {
         fill(screen, Area { x: less(close, 4) + i, y: less(middle, 4) + i, width: 2, height: 1 }, TEXT)
         fill(screen, Area { x: close + 3 - i, y: less(middle, 4) + i, width: 2, height: 1 }, TEXT)
