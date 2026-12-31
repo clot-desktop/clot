@@ -4,7 +4,8 @@ namespace clot
 const ITEM_WIDTH: u32 = 140
 /// A pinned app that is not running shows only its icon.
 const PIN_WIDTH: u32 = 40
-const ICON: u32 = 18
+const ICON: u32 = 20
+const DOCK_HEIGHT: u32 = 36
 const DOCK_PADDING: u32 = 6
 /// What is left on the screen edge while hidden, to bring it back with the pointer.
 const HANDLE: u32 = 3
@@ -151,7 +152,7 @@ fn dock_size(items: Vec<Item>, open: bool, margin: u32) -> (u32, u32) {
     if items.is_empty() { return (0, 0) }
     let width = DOCK_PADDING * 2
     for item in items { width += item_width(item) }
-    let height = if open { HEIGHT + margin } else { HANDLE }
+    let height = if open { DOCK_HEIGHT + margin } else { HANDLE }
     (width, height)
 }
 
@@ -176,33 +177,32 @@ fn layout_dock(open: bool, config: Config, home: str, mut known: Vec<Known>) nee
 fn draw_dock(width: u32, height: u32, config: Config, home: str, mut known: Vec<Known>) needs { Bar, std.sys.Fs } {
     // Only the handle fits: a short line in the accent color.
     if height <= HANDLE {
-        Bar.rect(width / 2 - 24, 0, 48, HANDLE, config.accent)
+        Bar.round(width / 2 - 24, 0, 48, HANDLE, 1, config.accent)
         Bar.commit()
         return
     }
-    Bar.rect(0, 0, width, HEIGHT, RULE)
-    Bar.rect(1, 1, width - 2, HEIGHT - 2, BACKGROUND)
+    card(0, 0, width, DOCK_HEIGHT)
     let x = DOCK_PADDING
     for item in dock_items(config, home, mut known) {
         let icon = known[item.app].icon
         let left = if item.window == 0 { x + (PIN_WIDTH - ICON) / 2 } else { x + 8 }
         if icon != 0 {
-            Bar.icon_draw(icon, left, (HEIGHT - ICON) / 2, ICON)
+            Bar.icon_draw(icon, left, (DOCK_HEIGHT - ICON) / 2, ICON)
         } else {
-            mark(left, (HEIGHT - DOTS * PITCH) / 2)
+            mark(left, (DOCK_HEIGHT - MARK) / 2)
         }
         if item.window != 0 {
             let window = item.window - 1
             let flags = Bar.window_flags(window)
             let focused = flags % 2 == 1
             let minimized = flags / 2 % 2 == 1
-            let color = if focused { FOREGROUND } else if minimized { RULE + 0x222222 } else { DIM }
+            let color = if focused { FOREGROUND } else if minimized { OFF } else { DIM }
             // Sixteen bytes of the name is what fits beside the icon.
             let name: Vec<u8> = []
             for _ in 0..16 { name.push(0) }
             let len = Bar.window_name(window, mut name).to_u64()
-            let _ = Bar.text(x + 8 + ICON + 8, 0, name[0..len], color)
-            if focused { Bar.rect(x + 8, HEIGHT - 4, ITEM_WIDTH - 16, 2, config.accent) }
+            let _ = Bar.text(x + 8 + ICON + 8, BAR_TEXT, name[0..len], color)
+            if focused { Bar.round(x + 8, DOCK_HEIGHT - 5, ITEM_WIDTH - 16, 2, 1, config.accent) }
         }
         x += item_width(item)
     }
@@ -270,7 +270,7 @@ test "the dock grows with what it holds and hides to a handle" {
     let items: Vec<Item> = [Item { window: 0, app: 0 }, Item { window: 1, app: 1 }]
     let width = PIN_WIDTH + ITEM_WIDTH + DOCK_PADDING * 2
     assert dock_size([], true, 8) == (0, 0)
-    assert dock_size(items, true, 8) == (width, HEIGHT + 8)
+    assert dock_size(items, true, 8) == (width, DOCK_HEIGHT + 8)
     assert dock_size(items, false, 8) == (width, HANDLE)
     assert item_at(items, 0).is_none()
     assert (item_at(items, DOCK_PADDING) ?? 9) == 0

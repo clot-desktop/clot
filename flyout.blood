@@ -226,22 +226,18 @@ fn short(name: str) -> str {
 
 fn draw_flyout(panel: Panel, pairing: bool, accent: u32) needs { Bar } {
     let height = flyout_height(panel, pairing)
-    Bar.rect(0, 0, FLYOUT_WIDTH, height, RULE)
-    Bar.rect(1, 1, FLYOUT_WIDTH - 2, height - 2, BACKGROUND)
+    card(0, 0, FLYOUT_WIDTH, height)
     label(PADDING, 0, if panel.wifi { "wi-fi" } else { "bluetooth" }, FOREGROUND)
     // The switch: a track, and a knob on the side it is on.
     let at = FLYOUT_WIDTH - PADDING - 32
-    Bar.rect(at, 8, 32, 14, if panel.on { accent } else { OFF })
-    Bar.rect(if panel.on { at + 20 } else { at + 2 }, 10, 10, 10, FOREGROUND)
-    Bar.rect(1, HEIGHT, FLYOUT_WIDTH - 2, 1, RULE)
+    Bar.round(at, 7, 32, 16, 8, if panel.on { accent } else { CONTROL })
+    Bar.round(if panel.on { at + 18 } else { at + 2 }, 9, 12, 12, 6, FOREGROUND)
+    Bar.rect(1, HEIGHT, FLYOUT_WIDTH - 2, 1, LINE)
 
     let y = HEIGHT + 1
     for n in 0..shown(panel) {
         let row = panel.rows[panel.scroll + n]
-        if row.active {
-            Bar.rect(1, y, FLYOUT_WIDTH - 2, HEIGHT, HIGHLIGHT)
-            Bar.rect(1, y, 3, HEIGHT, accent)
-        }
+        if row.active { Bar.round(6, y + 1, FLYOUT_WIDTH - 12, HEIGHT - 2, 8, CHOSEN) }
         label(PADDING, y, short(row.name), if row.active { FOREGROUND } else { DIM })
         let right = FLYOUT_WIDTH - PADDING
         if panel.wifi {
@@ -255,18 +251,18 @@ fn draw_flyout(panel: Panel, pairing: bool, accent: u32) needs { Bar } {
             }
         }
         if panel.pending == row.name {
-            label_end(right, y, "connecting..", accent)
+            label_end(right, y, "connecting..", RED_TEXT)
         } else if panel.failed == row.name && !row.active {
-            label_end(right, y, "failed", accent)
+            label_end(right, y, "failed", RED_TEXT)
         } else if row.active {
-            label_end(right, y, "connected", accent)
+            label_end(right, y, "connected", RED_TEXT)
         }
         y += HEIGHT
     }
     if !panel.asking.is_empty() {
         let dots = ""
         for _ in 0..panel.secret.len() { dots.push("*") }
-        Bar.rect(PADDING - 6, y + 3, FLYOUT_WIDTH - PADDING * 2 + 12, HEIGHT - 6, HIGHLIGHT)
+        Bar.round(PADDING - 6, y + 3, FLYOUT_WIDTH - PADDING * 2 + 12, HEIGHT - 6, 8, CONTROL)
         if dots.is_empty() {
             label(PADDING, y, "password, then enter", DIM)
         } else {

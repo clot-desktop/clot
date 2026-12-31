@@ -1,10 +1,12 @@
 /// The apps in the `.desktop` files, and a list that filters as you type and opens your pick.
 namespace clot
 
-const WIDTH: u32 = 520
+const WIDTH: u32 = 320
+/// The top of a menu, with the mark and what is typed; its rows start below.
+const MENU_HEADER: u32 = 46
+const MENU_ROW: u32 = 32
 /// The most entries a list shows at once.
 const ROWS: u64 = 10
-const HIGHLIGHT: u32 = 0x191919
 
 /// Where a menu goes: the middle of the screen, or under the `clot` button.
 const AT_CENTER: u32 = 1
@@ -136,43 +138,45 @@ fn first_row(selected: u64, rows: u64) -> u64 {
 }
 
 fn menu_height(rows: u64) -> u32 {
-    (rows.to_u32() + 1) * HEIGHT + 2
+    MENU_HEADER + rows.to_u32() * MENU_ROW + 8
 }
 
 /// `armed` is one more than the entry waiting for a second Enter, or 0.
 fn draw_menu(apps: Vec<App>, found: Vec<u64>, query: str, selected: u64, armed: u64, hint: str, rows: u64, accent: u32) needs { Bar } {
-    let height = menu_height(rows)
-    Bar.rect(0, 0, WIDTH, height, RULE)
-    Bar.rect(1, 1, WIDTH - 2, height - 2, BACKGROUND)
-    Bar.rect(1, HEIGHT, WIDTH - 2, 1, RULE)
-    mark(PADDING, (HEIGHT - DOTS * PITCH) / 2)
-    let start = PADDING + DOTS * PITCH + 10
-    let typed = Bar.text(start, 0, std.bytes.of_str(query), FOREGROUND)
-    Bar.rect(start + typed + 1, 7, 8, HEIGHT - 14, accent)
+    card(0, 0, WIDTH, menu_height(rows))
+    Bar.rect(1, MENU_HEADER - 6, WIDTH - 2, 1, LINE)
+    mark(PADDING + 2, (MENU_HEADER - 6 - MARK) / 2)
+    let start = PADDING + MARK + 14
+    let typed = Bar.text(start, 5, std.bytes.of_str(query), FOREGROUND)
+    Bar.rect(start + typed + 1, 12, 2, 16, accent)
     if query.is_empty() {
-        let _ = Bar.text(start + 16, 0, std.bytes.of_str(hint), DIM)
+        let _ = Bar.text(start + 8, 5, std.bytes.of_str(hint), DIM)
     }
     let first = first_row(selected, rows)
     for row in 0..rows {
         let i = first + row
         if i < found.len() {
-            let y = (row.to_u32() + 1) * HEIGHT + 1
-            let color = if i == selected { FOREGROUND } else { DIM }
-            if i == selected {
-                Bar.rect(1, y, WIDTH - 2, HEIGHT, HIGHLIGHT)
-                Bar.rect(1, y, 3, HEIGHT, accent)
-            }
+            let y = MENU_HEADER + row.to_u32() * MENU_ROW
+            if i == selected { Bar.round(8, y, WIDTH - 16, MENU_ROW, 8, CHOSEN) }
             let name = lower(apps[found[i]].name)
-            let end = start + Bar.text(start, y, std.bytes.of_str(name), color)
+            let _ = Bar.text(PADDING + 8, y + 1, std.bytes.of_str(name), if i == selected { FOREGROUND } else { DIM })
             if armed == found[i] + 1 {
-                let _ = Bar.text(end + 16, y, std.bytes.of_str("press enter again"), accent)
+                let again = std.bytes.of_str("press enter again")
+                let _ = Bar.small(WIDTH - PADDING - 8 - Bar.small_width(again), y + 1, again, RED_TEXT)
             }
         }
     }
     if found.is_empty() {
-        let _ = Bar.text(start, HEIGHT + 1, std.bytes.of_str("no results"), DIM)
+        let _ = Bar.text(PADDING + 8, MENU_HEADER, std.bytes.of_str("no results"), DIM)
     }
     Bar.commit()
+}
+
+/// The entry at height `y`, when `first` is the one at the top.
+fn menu_entry_at(y: u32, first: u64, rows: u64) -> Option<u64> {
+    if y < MENU_HEADER { return .None }
+    let row = ((y - MENU_HEADER) / MENU_ROW).to_u64()
+    if row < rows { .Some(first + row) } else { .None }
 }
 
 /// Runs entry `i`, unless it still needs to be confirmed.
@@ -201,11 +205,18 @@ fn run_menu(place: u32, apps: Vec<App>, hint: str, rows: u64, accent: u32) -> u8
         if event == EVENT_DRAW {
             draw_menu(apps, found, query, selected, armed, hint, rows, accent)
         } else if event == EVENT_CLICK {
-            if extra >= HEIGHT {
-                let i = first_row(selected, rows) + (extra / HEIGHT - 1).to_u64()
+            if menu_entry_at(extra, first_row(selected, rows), rows) is .Some(i) {
                 if i < found.len() {
                     selected = i
                     pick(apps, found, i, mut armed)
+                }
+            }
+        } else if event == EVENT_HOVER {
+            if menu_entry_at(extra, first_row(selected, rows), rows) is .Some(i) {
+                if i < found.len() && i != selected {
+                    selected = i
+                    armed = 0
+                    Bar.redraw()
                 }
             }
         } else if event == EVENT_SCROLL {
@@ -276,4 +287,11 @@ test "search, type and erase" {
     assert matches(apps, "").len() == 2
     assert type_char("a", 241) == "añ"
     assert erase("añ") == "a"
+}
+
+test "the pointer finds the entries of a menu" {
+    assert menu_entry_at(10, 0, 4).is_none()
+    assert (menu_entry_at(MENU_HEADER + 1, 0, 4) ?? 9) == 0
+    assert (menu_entry_at(MENU_HEADER + MENU_ROW + 1, 2, 4) ?? 9) == 3
+    assert menu_entry_at(menu_height(4) - 2, 0, 4).is_none()
 }

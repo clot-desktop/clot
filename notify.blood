@@ -68,11 +68,9 @@ fn note_text(field: u32) -> str needs { Bar } {
 fn draw_notes(notes: Vec<Note>, config: Config) needs { Bar } {
     let y: u32 = 0
     for n in notes {
-        Bar.rect(0, y, NOTE_WIDTH, NOTE_HEIGHT, RULE)
-        Bar.rect(1, y + 1, NOTE_WIDTH - 2, NOTE_HEIGHT - 2, BACKGROUND)
-        Bar.rect(1, y + 1, 3, NOTE_HEIGHT - 2, config.accent)
+        card(0, y, NOTE_WIDTH, NOTE_HEIGHT - 4)
         let _ = Bar.text(PADDING + 3, y + 3, std.bytes.of_str(n.summary), FOREGROUND)
-        let _ = Bar.text(PADDING + 3, y + 31, std.bytes.of_str(n.body), DIM)
+        let _ = Bar.text(PADDING + 3, y + 29, std.bytes.of_str(n.body), DIM)
         y += NOTE_HEIGHT
     }
     Bar.commit()

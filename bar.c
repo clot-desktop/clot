@@ -100,6 +100,24 @@ void bar_round(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t radius, 
     cairo_fill(bar.cr);
 }
 
+/* The mark of DESIGN.md: a C that a clot closes, drawn on a 100 x 100 box. */
+void bar_seal(uint32_t x, uint32_t y, uint32_t size, uint32_t ring, uint32_t clot) {
+    if (!bar.cr) return;
+    cairo_save(bar.cr);
+    cairo_translate(bar.cr, x, y);
+    cairo_scale(bar.cr, size / 100.0, size / 100.0);
+    set_color(ring);
+    cairo_set_line_width(bar.cr, 18);
+    cairo_set_line_cap(bar.cr, CAIRO_LINE_CAP_ROUND);
+    cairo_new_path(bar.cr);
+    cairo_arc_negative(bar.cr, 48.96, 50, 34, -0.7427, 0.7427);
+    cairo_stroke(bar.cr);
+    set_color(clot);
+    cairo_arc(bar.cr, 79, 50, 15, 0, 6.283185307179586);
+    cairo_fill(bar.cr);
+    cairo_restore(bar.cr);
+}
+
 #define TEXT "IBM Plex Mono, Open Mono, monospace 10"
 /* For hints and the names under icons. */
 #define SMALL "IBM Plex Mono, Open Mono, monospace 8.25"
@@ -494,6 +512,8 @@ static void create_surface(uint32_t mode, uint32_t width, uint32_t height) {
     if (mode == 0) {
         zwlr_layer_surface_v1_set_anchor(bar.layer, sides);
         zwlr_layer_surface_v1_set_exclusive_zone(bar.layer, height);
+        /* It floats. The space kept for it includes the margin above. */
+        zwlr_layer_surface_v1_set_margin(bar.layer, 8, 8, 0, 8);
     } else if (mode == 1) {
         zwlr_layer_surface_v1_set_keyboard_interactivity(bar.layer,
             ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE);
@@ -633,8 +653,8 @@ uint32_t bar_next(uint32_t *value, uint32_t *extra) {
             bar.dirty = 1;
             return EVENT_WINDOWS;
         }
-        /* The start menu follows the pointer: (x, y) of where it is now. */
-        if (bar.mode == 6 && bar.moved) {
+        /* Menus follow the pointer: (x, y) of where it is now. */
+        if ((bar.mode == 6 || bar.mode == 1) && bar.moved) {
             bar.moved = 0;
             *value = bar.pointer_x > 0 ? (uint32_t)bar.pointer_x : 0;
             *extra = bar.pointer_y > 0 ? (uint32_t)bar.pointer_y : 0;

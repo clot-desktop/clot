@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/logo.svg" alt="clot" width="560">
+  <img src="assets/logo.svg" alt="clot" width="440">
 </p>
 
 <p align="center">
@@ -8,7 +8,7 @@
 </p>
 
 <p align="center">
-  <img src="assets/desktop.png" alt="The Clot bar, launcher and wallpaper" width="900">
+  <img src="assets/desktop.png" alt="The Clot bar, notifications, dock and wallpaper" width="900">
 </p>
 <p align="center"><sub>Composited from frames Clot rendered in a virtual compositor, with a sample app list.</sub></p>
 
@@ -23,7 +23,7 @@
 | **Start menu** | Pinned apps as a grid and every `.desktop` app as a list; search as you type, arrows and Enter; settings and power |
 | **Power menu** | Suspend, log out, restart, shut down; the last three ask twice |
 | **Notifications** | Cards under the top right corner; click to dismiss |
-| **Wallpaper** | A clot, drawn dot by dot in Blood |
+| **Wallpaper** | The mark, large and faint |
 | **Session** | `labwc` as the compositor, themed to match |
 
 No toolkit: Wayland (`wlr-layer-shell`), cairo and pango through a small C file, everything

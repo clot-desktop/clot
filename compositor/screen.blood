@@ -148,7 +148,10 @@ fn reserved_height(clients: Vec<Client>, at_bottom: bool) -> u32 {
     for c in clients {
         for sf in c.surfaces {
             let below = has(sf.anchor, BOTTOM) && !has(sf.anchor, TOP)
-            if sf.mapped && sf.role != 0 && below == at_bottom && reserves(sf.exclusive) && sf.exclusive > reserved { reserved = sf.exclusive }
+            if !sf.mapped || sf.role == 0 || below != at_bottom || !reserves(sf.exclusive) { continue }
+            // The margin on the edge it hangs from is taken too.
+            let taken = sf.exclusive + if at_bottom { sf.margin_bottom } else { sf.margin_top }
+            if taken > reserved { reserved = taken }
         }
     }
     reserved
@@ -592,4 +595,12 @@ test "the bar spans the top and pushes the rest down" {
     let menu = Surface { id: 3, width: 520, height: 332, frames: [], pixels: [] }
     assert position(menu, 30, 960, 540).0 == 220
     assert position(menu, 30, 960, 540).1 == 119
+}
+
+test "a floating bar keeps the space above it too" {
+    let c = Client { id: 1, fd: -1, out: std.bytes.Bytes.new() }
+    c.surfaces.push(Surface { id: 1, role: 2, mapped: true, anchor: TOP + LEFT + RIGHT, margin_top: 8, want_height: 36, exclusive: 36, height: 36, frames: [], pixels: [] })
+    let clients: Vec<Client> = []
+    clients.push(c)
+    assert reserved_height(clients, false) == 44 && reserved_height(clients, true) == 0
 }

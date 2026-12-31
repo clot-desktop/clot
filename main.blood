@@ -13,6 +13,7 @@ extern service Bar {
     fn small(x: u32, y: u32, s: [u8], rgb: u32) -> u32 = "bar_small"
     fn small_width(s: [u8]) -> u32 = "bar_small_width"
     fn redraw() = "bar_redraw"
+    fn seal(x: u32, y: u32, size: u32, ring: u32, clot: u32) = "bar_seal"
     fn close() = "bar_close"
     fn spawn(cmd: [u8]) = "bar_spawn"
     fn spawn_self(arg: [u8]) = "bar_spawn_self"
@@ -72,27 +73,34 @@ const EVENT_TRAY: u32 = 10
 /// A right click; `EVENT_CLICK` is the left one.
 const EVENT_MENU: u32 = 11
 
+/// A line of text, and a row of a panel.
 const HEIGHT: u32 = 30
+const BAR_HEIGHT: u32 = 36
+/// Where a line of text goes on the bar and the dock.
+const BAR_TEXT: u32 = (BAR_HEIGHT - HEIGHT) / 2
 const PADDING: u32 = 12
 const TRAY_WIDTH: u32 = 28
 const TRAY_ICON: u32 = 18
 /// On each side of a status icon, and between it and its number.
 const STATUS_PADDING: u32 = 9
 const LABEL_GAP: u32 = 6
-// Palette in the style of the Blood projects: near black, blood red and grays.
+// The `sello` theme of DESIGN.md.
 const BACKGROUND: u32 = 0x0a0a0a
+const SURFACE: u32 = 0x17171a
+const LINE: u32 = 0x2a2a30
+const CONTROL: u32 = 0x2c2c32
+const CHOSEN: u32 = 0x2a2a30
 const FOREGROUND: u32 = 0xf2f2f2
 const DIM: u32 = 0x8a8a8a
 /// An icon of something that is off.
 const OFF: u32 = 0x484848
-const RULE: u32 = 0x262626
 const RED: u32 = 0xdc1f3a
-const MARK_DARK: u32 = 0x4b1a26
-const MARK_LIGHT: u32 = 0xff4258
-const MARK_SPARK: u32 = 0xfff3ec
+/// Red words: `RED` is too dark for small text.
+const RED_TEXT: u32 = 0xff4258
 
-/// Dots per side of the mark, and the distance between them in pixels.
-const DOTS: u32 = 9
+/// Side of the small mark.
+const MARK: u32 = 18
+/// Pixels per dot of the status icons.
 const PITCH: u32 = 2
 
 /// Which button is at `x`: 1 launcher, 2 terminal, 3 files, 4 volume, 5 power, 6 Bluetooth,
@@ -134,54 +142,21 @@ fn gap(a: u32, b: u32) -> u32 {
     if a > b { a - b } else { b - a }
 }
 
-/// The cells that make up the mark: center, squared radius and light spot, on a DOTS grid.
-@derive(Copy)
-struct Cell { x: u32, y: u32, r2: u32, lx: u32, ly: u32 }
-
-fn cell_color(c: Cell, col: u32, row: u32) -> Option<u32> {
-    let cx = gap(col, c.x)
-    let cy = gap(row, c.y)
-    if cx * cx + cy * cy > c.r2 { return .None }
-    let lx = gap(col, c.lx)
-    let ly = gap(row, c.ly)
-    let light = lx * lx + ly * ly
-    if light == 0 {
-        .Some(MARK_SPARK)
-    } else if light <= 2 {
-        .Some(MARK_LIGHT)
-    } else if light * 2 <= c.r2 * 3 {
-        .Some(RED)
-    } else {
-        .Some(MARK_DARK)
-    }
-}
-
-/// Color of the dot at (`col`, `row`): three blood cells stuck together, front one first.
-fn mark_color(col: u32, row: u32) -> Option<u32> {
-    if cell_color(Cell { x: 3, y: 5, r2: 10, lx: 2, ly: 4 }, col, row) is .Some(front) {
-        .Some(front)
-    } else if cell_color(Cell { x: 6, y: 2, r2: 5, lx: 5, ly: 1 }, col, row) is .Some(back) {
-        .Some(back)
-    } else {
-        cell_color(Cell { x: 7, y: 7, r2: 1, lx: 7, ly: 7 }, col, row)
-    }
-}
-
-/// The Clot mark, made of dots.
+/// The Clot mark, small.
 fn mark(x: u32, y: u32) needs { Bar } {
-    for row in 0..DOTS {
-        for col in 0..DOTS {
-            if mark_color(col, row) is .Some(color) {
-                Bar.rect(x + col * PITCH, y + row * PITCH, PITCH, PITCH, color)
-            }
-        }
-    }
+    Bar.seal(x, y, MARK, FOREGROUND, RED)
+}
+
+/// A panel with rounded corners and a thin border.
+fn card(x: u32, y: u32, width: u32, height: u32) needs { Bar } {
+    Bar.round(x, y, width, height, 12, LINE)
+    Bar.round(x + 1, y + 1, width - 2, height - 2, 11, SURFACE)
 }
 
 /// Draws a button starting at `x` and returns where it ends.
 fn button(x: u32, label: str) -> u32 needs { Bar } {
     let w = Bar.text_width(std.bytes.of_str(label)) + PADDING * 2
-    let _ = Bar.text(x + PADDING, 0, std.bytes.of_str(label), DIM)
+    let _ = Bar.text(x + PADDING, BAR_TEXT, std.bytes.of_str(label), DIM)
     x + w
 }
 
@@ -192,19 +167,19 @@ fn room(right: u32, width: u32, label: str) -> u32 needs { Bar } {
     let all = width + text + STATUS_PADDING * 2
     if right < all { return right }
     if !label.is_empty() {
-        let _ = Bar.text(right - STATUS_PADDING - text + LABEL_GAP, 0, std.bytes.of_str(label), DIM)
+        let _ = Bar.text(right - STATUS_PADDING - text + LABEL_GAP, BAR_TEXT, std.bytes.of_str(label), DIM)
     }
     right - all
 }
 
 /// Power, clock and the status icons, from the right. Returns where they start.
 fn draw_status(width: u32, seconds: u32, status: Status, config: Config, mut s: State) -> u32 needs { Bar } {
-    s.power_start = room(width, icon_width(POWER), "")
+    s.power_start = room(width - 4, icon_width(POWER), "")
     icon(s.power_start + STATUS_PADDING, POWER, config.accent)
 
     let time = clock_text(seconds)
     let x = s.power_start - Bar.text_width(std.bytes.of_str(time)) - STATUS_PADDING * 2
-    let _ = Bar.text(x + STATUS_PADDING, 0, std.bytes.of_str(time), FOREGROUND)
+    let _ = Bar.text(x + STATUS_PADDING, BAR_TEXT, std.bytes.of_str(time), FOREGROUND)
 
     if !status.battery.is_empty() {
         let percent: u32 = 0
@@ -258,27 +233,26 @@ fn draw_tray(right: u32, home: str, mut known: Vec<Known>, mut s: State) needs {
     let count = Bar.tray_count()
     if count == 0 || right < count * TRAY_WIDTH + s.third_end + PADDING { return }
     s.tray_start = right - count * TRAY_WIDTH
-    Bar.rect(right - 1, 8, 1, HEIGHT - 16, RULE)
+    Bar.rect(right - 1, 10, 1, BAR_HEIGHT - 20, LINE)
     for i in 0..count {
         let left = s.tray_start + i * TRAY_WIDTH + (TRAY_WIDTH - TRAY_ICON) / 2
-        let top = (HEIGHT - TRAY_ICON) / 2
+        let top = (BAR_HEIGHT - TRAY_ICON) / 2
         if Bar.tray_draw(i, left, top, TRAY_ICON) == 0 {
             let icon = tray_icon(mut known, tray_text(i, 0), tray_text(i, 1), home)
             if icon != 0 {
                 Bar.icon_draw(icon, left, top, TRAY_ICON)
             } else {
-                mark(left, (HEIGHT - DOTS * PITCH) / 2)
+                mark(left, top)
             }
         }
     }
 }
 
 fn draw(width: u32, seconds: u32, status: Status, config: Config, home: str, mut known: Vec<Known>, mut s: State) needs { Bar } {
-    Bar.rect(0, 0, width, HEIGHT, BACKGROUND)
-    Bar.rect(0, HEIGHT - 1, width, 1, RULE)
-    mark(PADDING, (HEIGHT - DOTS * PITCH) / 2)
-    let after_mark = PADDING + DOTS * PITCH
-    let _ = Bar.text(after_mark + 8, 0, std.bytes.of_str("clot"), FOREGROUND)
+    card(0, 0, width, BAR_HEIGHT)
+    mark(PADDING, (BAR_HEIGHT - MARK) / 2)
+    let after_mark = PADDING + MARK
+    let _ = Bar.text(after_mark + 8, BAR_TEXT, std.bytes.of_str("clot"), FOREGROUND)
     s.first_end = after_mark + 8 + Bar.text_width(std.bytes.of_str("clot")) + PADDING
     s.second_end = button(s.first_end, "terminal")
     s.third_end = button(s.second_end, "files")
@@ -321,7 +295,7 @@ fn scroll(x: u32, up: bool, s: State, mut status: Status) needs { std.sys.Proces
 }
 
 fn run_bar(config: Config) -> u8 needs { Bar, std.sys.Fs, std.sys.Process, std.sys.Env } {
-    if Bar.open(0, 0, HEIGHT) != 0 { return 1 }
+    if Bar.open(0, 0, BAR_HEIGHT) != 0 { return 1 }
     let home = std.sys.Env.var("HOME") ?? ""
     let known: Vec<Known> = []
     let s = State { first_end: 0, second_end: 0, third_end: 0 }
@@ -398,13 +372,6 @@ test "the clock pads with zeros" {
     assert clock_text(0) == "00:00:00"
     assert clock_text(9 * 3600 + 5 * 60 + 7) == "09:05:07"
     assert clock_text(86399) == "23:59:59"
-}
-
-test "the mark has empty corners and a lit front cell" {
-    assert mark_color(0, 0).is_none()
-    assert mark_color(8, 0).is_none()
-    assert (mark_color(2, 4) ?? 0) == MARK_SPARK
-    assert (mark_color(5, 1) ?? 0) == MARK_SPARK
 }
 
 test "each click lands on its button" {

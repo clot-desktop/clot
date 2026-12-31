@@ -189,6 +189,12 @@ which produces an `EVENT_TICK`.
   virtual KWin. `WAYLAND_DEBUG=1` on the app shows whether it sends `create_immed` or
   `wl_shm` pools. `wm --gpu` answers whether the GPU is usable; `CLOT_NO_GPU=1` turns it off.
 
+## Floating bars
+
+- A layer surface's exclusive zone does not include its margin on that edge: the compositor
+  adds it (as wlroots does), or windows go under a floating bar.
+- Panels and menus are ARGB with rounded corners. `card` in `main.blood` draws the frame.
+
 ## Text and animation
 
 - A window on its way is painted stretched: `Surface.drawn` says where this frame, and its

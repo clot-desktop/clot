@@ -12,7 +12,8 @@ if [ "${1:-}" = remove ]; then
 fi
 [ -x clot ] || { echo "build it first: blood build clot.main -o clot" >&2; exit 1; }
 if command -v pacman >/dev/null; then
-    pacman -S --needed labwc
+    # IBM Plex Mono is the font of DESIGN.md.
+    pacman -S --needed labwc ttf-ibm-plex
 else
     command -v labwc >/dev/null || { echo "install labwc first" >&2; exit 1; }
 fi

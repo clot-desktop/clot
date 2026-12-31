@@ -3,7 +3,8 @@
 A near-black desktop with one red, set in a monospace face. It belongs to the same family as
 [Blood](https://blood-lang.org) but has a mark of its own: never use Blood's drop or wordmark.
 
-This is the target. So far only the start menu (as `sello`) and most of the motion follow it.
+This is the target. So far the bar, dock, menus, panels, notifications, wallpaper and most of
+the motion follow `sello`; window frames and themes do not yet.
 
 ## One mark, two themes
 
