@@ -1,0 +1,87 @@
+/// Composing on the GPU, a window's dmabuf is not copied: the GPU samples the app's own
+/// buffer. The app gets it back when it shows the next one, not before, or it would draw
+/// over what we are still reading.
+namespace wm
+
+// How `Gpu.lend` says to take dmabufs.
+/// Copy their pixels, for composing on the CPU.
+const COPY_BUFFERS: u32 = 0
+const BORROW_BUFFERS: u32 = 1
+/// Borrow them and copy them too, so the damage check can redraw on the CPU.
+const BORROW_AND_COPY: u32 = 2
+
+/// Samples `buffer` as the surface's picture from now on, giving back the one before.
+fn borrow_picture(mut sf: Surface, mut out: std.bytes.Bytes, gpu: Gpu, buffer: Buffer) needs { Sys, Gl, std.Unsafe } {
+    if sf.lent != 0 && (sf.lent != sf.attached || sf.lent_gone) { give_back(mut sf, mut out, gpu) }
+    if gpu.lend == BORROW_AND_COPY {
+        read_pixels_of(mut sf, gpu, image_of(buffer), buffer)
+    } else {
+        take_size(mut sf, buffer)
+    }
+    let image = image_of(buffer)
+    sf.lent = sf.attached
+    sf.lent_image = image
+    sf.texture = image.texture
+    sf.texture_width = buffer.width
+    sf.texture_height = buffer.height
+    // Bound again, so the GPU looks anew at a buffer the app used before (see `read_image`).
+    Gl.bind_texture(GL_TEXTURE_2D, image.texture)
+    Gl.image_target(gpu.image_target, GL_TEXTURE_2D, image.handle)
+    read_by_the_pixel(image.texture)
+}
+
+/// The size and damage of `buffer`, with no pixels of our own.
+fn take_size(mut sf: Surface, buffer: Buffer) {
+    let width = min(buffer.width, 3840)
+    let height = min(buffer.height, 2160)
+    let whole = Area { x: 0, y: 0, width: width, height: height }
+    let hurt = sf.pending
+    sf.pending = nothing()
+    if sf.width == width && sf.height == height {
+        sf.changed = join(sf.changed, if is_empty(hurt) { whole } else { overlap(hurt, whole) })
+    } else {
+        // What it covered before must be drawn again too, in case it shrank.
+        sf.changed = join(sf.changed, join(whole, Area { x: 0, y: 0, width: sf.width, height: sf.height }))
+        sf.width = width
+        sf.height = height
+    }
+    sf.pixels = []
+}
+
+/// Stops sampling the borrowed buffer: the app may have it again.
+fn give_back(mut sf: Surface, mut out: std.bytes.Bytes, gpu: Gpu) needs { Sys, Gl } {
+    if sf.lent == 0 { return }
+    // One the app already destroyed was only kept alive for us.
+    if sf.lent_gone { release_image(gpu, sf.lent_image) } else { message(mut out, sf.lent, 0, []) }
+    sf.lent = 0
+    sf.lent_gone = false
+    sf.texture = 0
+    sf.texture_width = 0
+    sf.texture_height = 0
+}
+
+/// Whether some surface is still sampling that buffer, which is then released later.
+fn keep_while_shown(mut surfaces: Vec<Surface>, buffer: u32) -> bool {
+    for sf in mut surfaces {
+        if sf.lent == buffer && !sf.lent_gone {
+            sf.lent_gone = true
+            return true
+        }
+    }
+    false
+}
+
+test "a buffer destroyed while on screen is kept until it is replaced" {
+    let surfaces: Vec<Surface> = []
+    surfaces.push(Surface { id: 1, lent: 7, frames: [], pixels: [] })
+    assert !keep_while_shown(mut surfaces, 8)
+    assert keep_while_shown(mut surfaces, 7) && surfaces[0].lent_gone
+    // A new buffer with the old one's number is not the one being shown.
+    assert !keep_while_shown(mut surfaces, 7)
+}
+
+test "a borrowed buffer leaves no pixels of ours behind" {
+    let sf = Surface { id: 1, width: 4, height: 2, frames: [], pixels: [1, 2, 3, 4, 5, 6, 7, 8] }
+    take_size(mut sf, Buffer { pool: 0, offset: 0, width: 4, height: 2, stride: 16 })
+    assert sf.pixels.is_empty() && sf.changed.width == 4 && sf.changed.height == 2
+}

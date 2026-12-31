@@ -13,6 +13,8 @@ const SOLID_SURFACE: u32 = 1
 /// A surface whose pixels come already multiplied by their alpha.
 const CLEAR_SURFACE: u32 = 2
 const LETTER: u32 = 3
+/// Added to the surface modes for an app's own buffer, whose colors need no swapping.
+const BORROWED: u32 = 3
 
 const VERTEX_SOURCE: str = "#version 300 es
 layout(location = 0) in vec4 a_place;
@@ -42,7 +44,9 @@ void main() {
     if (v_mode == 0) color = v_color;
     else if (v_mode == 1) color = vec4(texture(u_picture, v_at).bgr, 1.0) * v_color.a;
     else if (v_mode == 2) color = texture(u_picture, v_at).bgra * v_color.a;
-    else color = v_color * texture(u_picture, v_at).r;
+    else if (v_mode == 3) color = v_color * texture(u_picture, v_at).r;
+    else if (v_mode == 4) color = vec4(texture(u_picture, v_at).rgb, 1.0) * v_color.a;
+    else color = texture(u_picture, v_at) * v_color.a;
 }"
 
 /// The letters the font has, in the order they sit in their picture.
@@ -103,17 +107,23 @@ fn linked() -> u32 needs { Sys, std.Unsafe } {
     if done == 0 { 0 } else { program }
 }
 
-/// A new texture read pixel by pixel, never smoothed between them.
+/// A new texture read pixel by pixel.
 fn new_texture() -> u32 needs { Sys } {
     let texture: u32 = 0
     Sys.gl_new_textures(1, mut texture)
+    read_by_the_pixel(texture)
+    texture
+}
+
+/// Never smoothed between pixels. A texture of an app's buffer needs this too: as they
+/// come, they read as black.
+fn read_by_the_pixel(texture: u32) needs { Sys } {
     Sys.gl_bind_texture(GL_TEXTURE_2D, texture)
     // Nearest, and no repeating past the edges.
     Sys.gl_texture_parameter(GL_TEXTURE_2D, 0x2800, 0x2600)
     Sys.gl_texture_parameter(GL_TEXTURE_2D, 0x2801, 0x2600)
     Sys.gl_texture_parameter(GL_TEXTURE_2D, 0x2802, 0x812F)
     Sys.gl_texture_parameter(GL_TEXTURE_2D, 0x2803, 0x812F)
-    texture
 }
 
 fn letter_code(slot: u32) -> u32 {
@@ -226,7 +236,8 @@ fn gpu_surface(screen: Screen, sf: Surface, part: Area, from: (f32, f32, f32, f3
     let wide = sf.texture_width.to_f32()
     let tall = sf.texture_height.to_f32()
     let source = (from.0 / wide, from.1 / tall, from.2 / wide, from.3 / tall)
-    quad(screen, part, source, 0, screen.alpha, if skip_clear { CLEAR_SURFACE } else { SOLID_SURFACE })
+    let mode = if skip_clear { CLEAR_SURFACE } else { SOLID_SURFACE }
+    quad(screen, part, source, 0, screen.alpha, if sf.lent != 0 { mode + BORROWED } else { mode })
 }
 
 /// A letter with its top left corner at (`x`, `y`). `screen.gpu` is the picture of them.
@@ -243,6 +254,8 @@ fn gpu_letter(screen: Screen, x: u32, y: u32, c: u32, width: u32, color: u32) ne
 
 /// Gives the surface's texture what changed in our copy of its pixels.
 fn upload_surface(mut sf: Surface) needs { Sys, std.Unsafe } {
+    // The app's own buffer is the texture.
+    if sf.lent != 0 { return }
     if sf.width == 0 || sf.height == 0 || sf.pixels.len() != (sf.width * sf.height).to_u64() { return }
     let whole = sf.texture == 0 || sf.texture_width != sf.width || sf.texture_height != sf.height
     if !whole && is_empty(sf.changed) { return }
@@ -269,7 +282,7 @@ fn upload_surfaces(mut d: Desktop) needs { Sys, std.Unsafe } {
     for c in mut d.clients {
         for sf in mut c.surfaces {
             upload_surface(mut sf)
-            if sf.texture != 0 { kept.push(sf.texture) }
+            if sf.texture != 0 && sf.lent == 0 { kept.push(sf.texture) }
         }
     }
     for old in d.textures {

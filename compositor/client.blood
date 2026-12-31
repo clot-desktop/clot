@@ -141,6 +141,10 @@ fn send_frames(mut c: Client, time: u32) {
 
 /// Releases everything a client that left was holding.
 fn drop_client(mut c: Client) needs { Sys, Gl } {
+    // Buffers it destroyed while we were showing them.
+    for sf in c.surfaces {
+        if sf.lent != 0 && sf.lent_gone { release_image(c.gpu, sf.lent_image) }
+    }
     for id in c.buffers.keys_view() {
         if c.buffers.lookup(id) is .Some(b) {
             if b.image != 0 { release_image(c.gpu, image_of(b)) }
@@ -367,7 +371,7 @@ fn request(mut c: Client, mut seat: Seat, s: Scratch, m: Message) needs { Sys, G
     } else if kind == BUFFER && m.opcode == 0 {
         if c.buffers.remove(m.object) is .Some(buffer) {
             if buffer.image != 0 {
-                release_image(c.gpu, image_of(buffer))
+                if !keep_while_shown(mut c.surfaces, m.object) { release_image(c.gpu, image_of(buffer)) }
             } else {
                 change_pool(mut c, buffer.pool, 0, 1, false)
                 release_pool(mut c, buffer.pool)
@@ -388,7 +392,11 @@ fn request(mut c: Client, mut seat: Seat, s: Scratch, m: Message) needs { Sys, G
     } else if kind == SURFACE && m.opcode == 0 {
         let kept: Vec<Surface> = []
         for sf in move std.mem.take(mut c.surfaces) {
-            if sf.id != m.object { kept.push(move sf) }
+            if sf.id != m.object {
+                kept.push(move sf)
+            } else {
+                give_back(mut sf, mut c.out, c.gpu)
+            }
         }
         c.surfaces = kept
         surface_gone(mut seat, Target { client: c.id, surface: m.object })
@@ -530,8 +538,19 @@ fn commit(mut sf: Surface, mut out: std.bytes.Bytes, gpu: Gpu, buffers: Map<u32,
         sf.has_attach = false
         if sf.attached == 0 {
             sf.mapped = false
+            give_back(mut sf, mut out, gpu)
         } else if buffers.lookup(sf.attached) is .Some(buffer) {
-            if buffer.image != 0 {
+            // Bars and menus are still copied: which of their pixels are clear decides how
+            // they are painted.
+            let borrowed = buffer.image != 0 && gpu.lend != COPY_BUFFERS && sf.role == 0
+            if borrowed {
+                borrow_picture(mut sf, mut out, gpu, buffer)
+                sf.mapped = true
+            } else {
+                give_back(mut sf, mut out, gpu)
+            }
+            if borrowed {
+            } else if buffer.image != 0 {
                 read_pixels_of(mut sf, gpu, image_of(buffer), buffer)
                 sf.mapped = true
             } else if pools.lookup(buffer.pool) is .Some(pool) {
@@ -539,7 +558,7 @@ fn commit(mut sf: Surface, mut out: std.bytes.Bytes, gpu: Gpu, buffers: Map<u32,
                 sf.mapped = true
             }
             // The pixels are copied, so the client can have its buffer back.
-            message(mut out, sf.attached, 0, [])
+            if !borrowed { message(mut out, sf.attached, 0, []) }
         }
     }
     // Frame callbacks wait for `send_frames`, so apps draw no faster than the screen.

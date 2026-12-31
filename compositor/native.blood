@@ -64,7 +64,7 @@ struct Output { connector: u32, crtc: u32, modes: u64 }
 
 /// A framebuffer: its id, the buffer behind it and where it is mapped.
 @derive(Copy)
-struct Picture { fb: u32, handle: u32, pixels: u64, width: u32, height: u32, pitch: u32 }
+struct Picture { fb: u32, handle: u32, pixels: u64, width: u32, height: u32, pitch: u32, gl: u32 = 0 }
 
 /// The first connected screen.
 fn find_output(card: i32) -> Option<Output> needs { Sys, std.Unsafe } {
@@ -278,6 +278,8 @@ struct View {
     since: u64 = 0
     /// What the picture at the back lacks: the parts the last frame changed.
     stale: Vec<Area> = []
+    /// Composing on the GPU: the framebuffer frames are drawn in, for `pictures` to copy.
+    drawn: u32 = 0
 }
 
 /// Where the time goes, written to the log now and then.
@@ -308,8 +310,13 @@ fn report(mut m: Meter, keys: u64, modifiers: u32) needs { std.sys.Stdio } {
     m = Meter {}
 }
 
-/// Copies those parts of the composed frame into a picture.
-fn copy_rects(picture: Picture, frame: u64, rects: Vec<Area>) needs { Sys, std.Unsafe } {
+/// Copies those parts of the composed frame into a picture: from `frame` in memory, or
+/// from the framebuffer `drawn` for a picture of the GPU's.
+fn copy_rects(picture: Picture, frame: u64, drawn: u32, rects: Vec<Area>) needs { Sys, std.Unsafe } {
+    if picture.gl != 0 {
+        gpu_copy(drawn, picture.gl, rects)
+        return
+    }
     for r in rects {
         let x = r.x.to_u64()
         for row in r.y..(r.y + r.height) {
@@ -348,8 +355,10 @@ fn mark_dirty(card: i32, fb: u32, rects: Vec<Area>, dirty: u64, clips: u64) need
 fn show_frame(mut view: View, card: i32, output: Output, frame: u64, rects: Vec<Area>, request: u64, dirty: u64, clips: u64) -> bool needs { Sys, std.Unsafe } {
     if view.pictures.len() == 2 {
         let back = 1 - view.front
-        copy_rects(view.pictures[back], frame, view.stale)
-        copy_rects(view.pictures[back], frame, rects)
+        copy_rects(view.pictures[back], frame, view.drawn, view.stale)
+        copy_rects(view.pictures[back], frame, view.drawn, rects)
+        // Handed to the GPU; the switch waits for it to be done drawing.
+        if view.drawn != 0 { Sys.gl_flush() }
         if page_flip(card, output, view.pictures[back].fb, request) {
             view.front = back
             view.stale = rects.clone()
@@ -359,7 +368,8 @@ fn show_frame(mut view: View, card: i32, output: Output, frame: u64, rects: Vec<
         // Refused: change the picture on screen instead. Both are then up to date.
         view.stale = []
     }
-    copy_rects(view.pictures[view.front], frame, rects)
+    copy_rects(view.pictures[view.front], frame, view.drawn, rects)
+    if view.drawn != 0 { Sys.gl_finish() }
     mark_dirty(card, view.pictures[view.front].fb, rects, dirty, clips)
     false
 }
@@ -599,6 +609,21 @@ fn serve_screen(path: str, screenshot: str, seconds: u32, speeds: (u32, u32)) ->
         std.sys.Stdio.eprintln("the kernel refused to show the picture")
         return 6
     }
+    // Asked for, the GPU composes into buffers of its own. Whatever fails leaves us with the
+    // ones already on screen.
+    if std.sys.Env.var("CLOT_GPU_DRAW").is_some() {
+        let render = Renderer {}
+        let onto_gpu = false
+        if gpu_screen(card, d.gpu, width, height, mut render) is .Some(made) {
+            if show(card, output, made[0].fb, mode) {
+                view = View { pictures: made, drawn: render.framebuffer }
+                d.render = render
+                d.gpu.lend = BORROW_BUFFERS
+                onto_gpu = true
+            }
+        }
+        std.sys.Stdio.eprintln(if onto_gpu { "gpu: composing on the screen's buffers" } else { "gpu: it cannot compose on the screen, the CPU does" })
+    }
     let cursor_request = zeroed(7)
     let shapes: Vec<Picture> = []
     for i in 0..SHAPES {
@@ -665,7 +690,8 @@ fn serve_screen(path: str, screenshot: str, seconds: u32, speeds: (u32, u32)) ->
         // While a frame waits for the refresh, changes pile up and go out in the next one.
         if changed && visible && !view.pending {
             let started = now_us(clock)
-            let rects = redraw(mut d, Screen { pixels: frame, width: width, height: height }, everything)
+            let onto = on_gpu(mut d, Screen { pixels: frame, width: width, height: height })
+            let rects = redraw(mut d, onto, everything)
             everything = false
             changed = false
             if !rects.is_empty() {
@@ -722,7 +748,14 @@ fn serve_screen(path: str, screenshot: str, seconds: u32, speeds: (u32, u32)) ->
                             if had { let _ = show(card, output, get(before, 4), before + MODE_AT * 4) }
                             for c in mut d.clients { drop_client(mut c) }
                             report(mut meter, d.seat.keys_down.len(), d.seat.depressed)
-                            if !screenshot.is_empty() { save(Screen { pixels: frame, width: width, height: height }, screenshot)? }
+                            if !screenshot.is_empty() {
+                                if view.drawn != 0 {
+                                    let whole: Vec<Area> = [Area { x: 0, y: 0, width: width, height: height }]
+                                    Sys.gl_bind_framebuffer(GL_FRAMEBUFFER, view.drawn)
+                                    read_back(whole, frame, width)
+                                }
+                                save(Screen { pixels: frame, width: width, height: height }, screenshot)?
+                            }
                             let _ = Bus.disconnect(login.bus)
                             return 0
                         } else if action.kind == SWITCH {

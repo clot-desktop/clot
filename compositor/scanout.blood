@@ -1,0 +1,122 @@
+/// Composing straight for the screen: the GPU's own buffers, which the card shows. A frame
+/// is drawn in the renderer's picture as ever, and its changed parts are then copied into
+/// the buffer at the back, all on the GPU.
+namespace wm
+
+const ADD_FB2: u64 = 0xc06864b8
+const REMOVE_FB: u64 = 0xc00464af
+/// `ADD_FB2` flag: the layout of the pixels is named.
+const WITH_MODIFIER: u32 = 2
+/// GBM: a buffer the screen can show and the GPU can draw in.
+const FOR_SCREEN: u32 = 5
+
+/// A framebuffer of the card's, made from a buffer of its own that we can draw in.
+fn gpu_picture(card: i32, maker: u64, gpu: Gpu, width: u32, height: u32) -> Option<Picture> needs { Sys, Gl, std.Unsafe } {
+    let buffer = Gl.gbm_buffer(maker, width, height, XRGB8888, FOR_SCREEN)
+    if buffer == 0 { return .None }
+    let handle = (Gl.gbm_handle(buffer) % 0x100000000).to_u32()
+    let stride = Gl.gbm_stride(buffer)
+    let modifier = Gl.gbm_modifier(buffer)
+    let add = zeroed(26)
+    put(add, 1, width)
+    put(add, 2, height)
+    put(add, 3, XRGB8888)
+    put(add, 5, handle)
+    put(add, 9, stride)
+    if modifier != NO_MODIFIER {
+        put(add, 4, WITH_MODIFIER)
+        put_long(add, 9, modifier)
+    }
+    if Sys.ioctl(card, ADD_FB2, add) != 0 {
+        // A driver that takes no layouts finds it out from the buffer.
+        put(add, 4, 0)
+        put_long(add, 9, 0)
+        if Sys.ioctl(card, ADD_FB2, add) != 0 {
+            Gl.gbm_free(buffer)
+            return .None
+        }
+    }
+    let fd = Gl.gbm_fd(buffer)
+    let made = import_image(gpu, width, height, XRGB8888, [Plane { fd: fd, index: 0, offset: 0, stride: stride, modifier: modifier }])
+    let _ = Sys.close(fd)
+    if made is .Some(image) {
+        // Black until the first frame, not whatever the memory held.
+        Gl.bind_framebuffer(GL_FRAMEBUFFER, image.framebuffer)
+        Gl.clear_color(0.0, 0.0, 0.0, 1.0)
+        Gl.clear(0x4000)
+        return .Some(Picture { fb: get(add, 0), handle: handle, pixels: 0, width: width, height: height, pitch: stride, gl: image.framebuffer })
+    }
+    let id = zeroed(1)
+    put(id, 0, get(add, 0))
+    let _ = Sys.ioctl(card, REMOVE_FB, id)
+    Gl.gbm_free(buffer)
+    .None
+}
+
+/// Copies those parts from one framebuffer to the same place of another.
+fn gpu_copy(from: u32, to: u32, rects: Vec<Area>) needs { Sys } {
+    // GL_READ_FRAMEBUFFER and GL_DRAW_FRAMEBUFFER
+    Sys.gl_bind_framebuffer(0x8CA8, from)
+    Sys.gl_bind_framebuffer(0x8CA9, to)
+    for r in rects {
+        let left = r.x.to_i32()
+        let top = r.y.to_i32()
+        let right = (r.x + r.width).to_i32()
+        let bottom = (r.y + r.height).to_i32()
+        // GL_COLOR_BUFFER_BIT and GL_NEAREST
+        Sys.gl_blit(left, top, right, bottom, left, top, right, bottom, 0x4000, 0x2600)
+    }
+}
+
+/// The renderer and the two buffers to switch between, if the GPU can do all of it.
+fn gpu_screen(card: i32, gpu: Gpu, width: u32, height: u32, mut render: Renderer) -> Option<Vec<Picture>> needs { Sys, Gl, std.Unsafe } {
+    if gpu.display == 0 { return .None }
+    let made = make_renderer()
+    if made.program == 0 { return .None }
+    let maker = Gl.gbm_device(card)
+    if maker == 0 { return .None }
+    let .Some(first) = gpu_picture(card, maker, gpu, width, height) else { return .None }
+    let .Some(second) = gpu_picture(card, maker, gpu, width, height) else { return .None }
+    render = made
+    size_target(mut render, width, height)
+    let pictures: Vec<Picture> = []
+    pictures.push(first)
+    pictures.push(second)
+    .Some(pictures)
+}
+
+/// `wm --gpu-screen`: everything `gpu_screen` needs and a frame through it, without
+/// putting anything on the screen. Exit status 0 when it all works.
+fn try_gpu_screen() -> u8 needs { Sys, Gl, std.Unsafe, std.sys.Stdio } {
+    let card = Gl.open(c"/dev/dri/card0", 0x80002)
+    if card < 0 { card = Gl.open(c"/dev/dri/card1", 0x80002) }
+    if card < 0 {
+        std.sys.Stdio.eprintln("the graphics card cannot be opened from here")
+        return 2
+    }
+    let gpu = open_gpu()
+    let render = Renderer {}
+    let .Some(pictures) = gpu_screen(card, gpu, BENCH_WIDTH, BENCH_HEIGHT, mut render) else {
+        std.sys.Stdio.eprintln("the GPU cannot draw on buffers for the screen")
+        return 1
+    }
+    let size = (BENCH_WIDTH * BENCH_HEIGHT).to_u64() * 4
+    let shown = Sys.malloc(size)
+    let drawn = Sys.malloc(size)
+    let d = bench_desktop()
+    d.render = render
+    let screen = Screen { pixels: shown, width: BENCH_WIDTH, height: BENCH_HEIGHT }
+    let rects = redraw(mut d, on_gpu(mut d, screen), true)
+    gpu_copy(render.framebuffer, pictures[1].gl, rects)
+    Sys.gl_finish()
+    Sys.gl_bind_framebuffer(GL_FRAMEBUFFER, pictures[1].gl)
+    read_back(rects, shown, BENCH_WIDTH)
+    let wrong = differences(d.clients, d.scene, d.skin, screen, drawn, 4)
+    for picture in pictures {
+        let id = zeroed(1)
+        put(id, 0, picture.fb)
+        let _ = Sys.ioctl(card, REMOVE_FB, id)
+    }
+    std.sys.Stdio.eprintln("buffers for the screen: made, drawn and read back, $wrong pixels unlike the CPU's")
+    if wrong == 0 { 0 } else { 1 }
+}

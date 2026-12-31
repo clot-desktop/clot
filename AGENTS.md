@@ -192,14 +192,19 @@ which produces an `EVENT_TICK`.
 
 ## Composing on the GPU
 
-- `compositor/render.blood`, unfinished and off unless `CLOT_GPU_DRAW=1`: nested mode only.
-  It draws the same scene as the CPU through `Screen.gpu`; `./wm --bench x` times both and
-  counts the pixels that differ.
-- Alone it is not faster: apps' pictures are still read back and uploaded again, and the
-  processor spends about as long handing quads over as it did painting. The gain needs the
-  screen's own buffers as the target and apps' dmabufs as textures.
-- Rounding differs by up to 4 levels, and stretched frames pick some pixels differently, so
-  the damage check still reports frames of animations.
+- Off unless `CLOT_GPU_DRAW=1`, which the session sets if `~/.config/clot/gpu-draw` exists. `render.blood` draws the CPU's scene through `Screen.gpu`,
+  `lend.blood` samples apps' dmabufs instead of copying them, and `scanout.blood` copies each
+  frame into GBM buffers the card shows.
+- `./wm --bench x` times CPU and GPU and counts differing pixels. `./wm --gpu-screen` tries
+  the whole screen path except the page flip, without touching the screen: the card can be
+  opened from the running session.
+- Composing alone is not faster: handing the quads over costs the processor about as much
+  as painting. The gain is in not copying apps' buffers and the finished frame.
+- A borrowed buffer is released when the next one replaces it, and outlives its
+  `wl_buffer` until then. Set nearest filtering on an imported texture or it samples black.
+- With `WM_DEBUG` the nested compositor borrows and also copies, so the damage check can
+  redraw on the CPU. Rounding differs by up to 4 levels, and stretched frames pick some
+  pixels differently, so frames of animations are still reported: look at which frames.
 
 ## Floating bars
 

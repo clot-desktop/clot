@@ -15,6 +15,13 @@ else
     seconds="${CLOT_SECONDS:-0}"
 fi
 socket="$XDG_RUNTIME_DIR/clot-wm"
+# Beside a session that is already running (this one started to try something), take another
+# socket and leave alone the services that session relies on.
+second=""
+if pgrep -u "$(id -u)" -f -- "--screen $socket( |\$)" >/dev/null 2>&1; then
+    second=1
+    socket="$socket-2"
+fi
 rm -f "$socket"
 # The session before this one is where a problem usually is: keep its logs.
 for old in "$log" "${log%.log}-pieces.log"; do
@@ -34,10 +41,12 @@ trap 'kill $pids 2>/dev/null || true; rm -f "$socket"
 # must be told where the screen is, and whatever already runs has to start over.
 portals="xdg-desktop-portal.service xdg-desktop-portal-gtk.service plasma-xdg-desktop-portal-kde.service"
 restart_portals() {
+    [ -z "$second" ] || return 0
     systemctl --user reset-failed $portals 2>/dev/null || true
     systemctl --user stop $portals 2>/dev/null || true
 }
 leave_portals() {
+    [ -z "$second" ] || return 0
     systemctl --user unset-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE QT_QPA_PLATFORM 2>/dev/null || true
     restart_portals
 }
@@ -49,6 +58,8 @@ export QT_QPA_PLATFORM=wayland
 # Apps draw on the GPU if the compositor can read what they draw. If one misbehaves,
 # `touch ~/.config/clot/no-gpu` and log in again.
 [ ! -f "${XDG_CONFIG_HOME:-$HOME/.config}/clot/no-gpu" ] || export CLOT_NO_GPU=1
+# Composing on the GPU too is new: `touch ~/.config/clot/gpu-draw` to use it.
+[ ! -f "${XDG_CONFIG_HOME:-$HOME/.config}/clot/gpu-draw" ] || export CLOT_GPU_DRAW=1
 if ! "$wm" --gpu >/dev/null 2>&1; then
     export CLOT_NO_GPU=1 GSK_RENDERER=cairo GDK_DISABLE=vulkan,gl
 fi
@@ -63,7 +74,7 @@ done
 export WAYLAND_DISPLAY="$socket"
 # The power menu logs out by stopping this.
 export CLOT_WM_PID="$server"
-dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE QT_QPA_PLATFORM || true
+[ -n "$second" ] || dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE QT_QPA_PLATFORM || true
 restart_portals
 for piece in wallpaper "" dock notify; do
     # Why a piece stopped is worth keeping: it goes next to the compositor's log.

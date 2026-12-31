@@ -289,6 +289,7 @@ fn serve(host_path: str, path: str, screenshot: str, click: str, debug: bool) ne
     if d.gpu.display != 0 && std.sys.Env.var("CLOT_GPU_DRAW").is_some() {
         d.render = make_renderer()
         std.sys.Stdio.eprintln(if d.render.program != 0 { "gpu: composing on it too" } else { "gpu: its shaders failed, composing on the CPU" })
+        if d.render.program != 0 { d.gpu.lend = if debug { BORROW_AND_COPY } else { BORROW_BUFFERS } }
     }
     let check = if debug { Sys.malloc(3840 * 2160 * 4) } else { 0 }
     let drawn: (u32, u32) = (0, 0)
@@ -444,7 +445,8 @@ fn chosen_gpu() -> Gpu needs { Sys, Gl, std.Unsafe, std.sys.Env, std.sys.Stdio }
 
 /// Usage: wm SOCKET_PATH [SCREENSHOT_PATH], inside a running desktop, or
 /// wm --screen SOCKET_PATH [SCREENSHOT_PATH], from a text console, or wm --bench. wm --gpu
-/// answers whether apps may draw on the GPU.
+/// answers whether apps may draw on the GPU, and wm --gpu-screen whether we can compose for
+/// the screen on it (only asked: `CLOT_GPU_DRAW=1` turns it on).
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         provide { std.os.Libc } {
@@ -460,6 +462,7 @@ pub fn main() -> u8 {
                             if args[0] == "--gpu" {
                                 return if chosen_gpu().display != 0 { 0 } else { 1 }
                             }
+                            if args[0] == "--gpu-screen" { return try_gpu_screen() }
                             if args[0] == "--bench" {
                                 bench()
                                 return 0

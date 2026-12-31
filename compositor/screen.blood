@@ -6,6 +6,11 @@ struct Surface {
     texture: u32 = 0
     texture_width: u32 = 0
     texture_height: u32 = 0
+    /// A dmabuf of the app's the GPU is sampling: its number, what the GPU knows it by, and
+    /// whether the app has destroyed it since (lend.blood).
+    lent: u32 = 0
+    lent_image: Image = Image { handle: 0, texture: 0, framebuffer: 0 }
+    lent_gone: bool = false
     id: u32
     role: u32 = 0
     xdg: u32 = 0

@@ -13,6 +13,7 @@ extern service Gl {
     fn gbm_stride(buffer: u64) -> u32 = "gbm_bo_get_stride"
     fn gbm_modifier(buffer: u64) -> u64 = "gbm_bo_get_modifier"
     fn gbm_free(buffer: u64) = "gbm_bo_destroy"
+    fn gbm_handle(buffer: u64) -> u64 = "gbm_bo_get_handle"
 
     fn display(platform: u32, native: u64, attribs: u64) -> u64 = "eglGetPlatformDisplay"
     fn initialize(display: u64, mut major: i32, mut minor: i32) -> u32 = "eglInitialize"
@@ -72,6 +73,8 @@ struct Gpu {
     table_fd: i32 = -1
     /// Room for the attributes of an image.
     attribs: u64 = 0
+    /// Whether to copy apps' buffers or borrow them (lend.blood).
+    lend: u32 = 0
 }
 
 /// What the GPU knows a buffer by.

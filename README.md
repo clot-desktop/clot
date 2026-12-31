@@ -203,6 +203,11 @@ Apps can draw on the GPU (`linux-dmabuf`: OpenGL and Vulkan). The compositor its
 the CPU, and the GPU reads back for it what each app changed. If an app misbehaves,
 `touch ~/.config/clot/no-gpu` and log in again: everything draws in software, as before.
 
+Composing on the GPU too is new, and spares the processor. It is off by default: turn it on
+for the session with `touch ~/.config/clot/gpu-draw` and log in again (remove the file to go
+back). If the GPU cannot do it, the CPU composes as before. To try it once from a text
+console, without installing: `CLOT_GPU_DRAW=1 compositor/start.sh`.
+
 It does not yet share the clipboard with the outer desktop or drag and drop.
 
 ```sh
