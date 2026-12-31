@@ -1,0 +1,287 @@
+/// The appearance panel: theme, accent, wallpaper and the task bar. A choice is written to
+/// the config file, which every piece watches, so it shows at once.
+namespace clot
+
+const LOOK_WIDTH: u32 = 420
+const LOOK_TITLE: u32 = 46
+const SECTION: u32 = 24
+const CHIP_HEIGHT: u32 = 30
+const SWATCH: u32 = 28
+const PICTURES: u64 = 5
+
+/// How a choice is drawn.
+const CHIP: u32 = 0
+const DOT: u32 = 1
+const WIDE: u32 = 2
+const HEADING: u32 = 3
+
+/// Something to click: it writes `key = value`. `color` is a swatch's.
+struct Choice { kind: u32, x: u32, y: u32, width: u32, height: u32, key: str = "", value: str = "", label: str = "", color: u32 = 0 }
+
+/// `text` with the line for `key` set to `value`, or taken out when `value` is empty.
+fn set_key(text: str, key: str, value: str) -> str {
+    let out = ""
+    let done = false
+    for line in text.lines() {
+        let same = false
+        if !line.starts_with("#") {
+            if find_equals(line) is .Some(at) { same = line[0..at].trim() == key }
+        }
+        if same {
+            if !done && !value.is_empty() { out = "$out$key = $value\n" }
+            done = true
+        } else {
+            out = "$out$line\n"
+        }
+    }
+    if !done && !value.is_empty() { out = "$out$key = $value\n" }
+    out
+}
+
+fn is_picture(name: str) -> bool {
+    name.ends_with(".png") || name.ends_with(".jpg") || name.ends_with(".jpeg")
+}
+
+/// The first pictures in the folders where people keep them.
+fn pictures(home: str) -> Vec<str> needs { std.sys.Fs } {
+    let found: Vec<str> = []
+    for folder in ["$home/Pictures/Wallpapers", "$home/Pictures"] {
+        try {
+            for entry in std.sys.Fs.list(folder)? {
+                if found.len() < PICTURES && is_picture(entry.name) { found.push(std.path.join(folder, entry.name)) }
+            }
+        } catch {
+            _ => {}
+        }
+    }
+    found
+}
+
+fn theme_names(home: str) -> Vec<str> needs { std.sys.Fs } {
+    let names: Vec<str> = ["sello", "gota"]
+    try {
+        for entry in std.sys.Fs.list("$home/.config/clot/themes")? {
+            if entry.name != "sello" && entry.name != "gota" && std.sys.Fs.exists("$home/.config/clot/themes/${entry.name}/theme")? {
+                names.push(entry.name.clone())
+            }
+        }
+    } catch {
+        _ => {}
+    }
+    names
+}
+
+fn file_name(path: str) -> str {
+    let last = ""
+    for part in path.split("/") { last = part.clone() }
+    last
+}
+
+/// A row of chips that goes on below when it runs out of width. Returns where it ends.
+fn add_chips(mut choices: Vec<Choice>, y: u32, key: str, values: Vec<str>) -> u32 needs { Bar } {
+    let x: u32 = 14
+    let row = y
+    for value in values {
+        let width = Bar.text_width(std.bytes.of_str(value)) + 28
+        if x + width > LOOK_WIDTH - 14 && x > 14 {
+            x = 14
+            row += CHIP_HEIGHT + 6
+        }
+        choices.push(Choice { kind: CHIP, x: x, y: row, width: width, height: CHIP_HEIGHT, key: key.clone(), value: value.clone(), label: value.clone() })
+        x += width + 8
+    }
+    row + CHIP_HEIGHT + 8
+}
+
+fn heading(mut choices: Vec<Choice>, y: u32, label: str) -> u32 {
+    choices.push(Choice { kind: HEADING, x: 14, y: y, width: 0, height: 0, label: label.clone() })
+    y + SECTION
+}
+
+/// Everything on the panel, and its height.
+fn choices_of(themes: Vec<str>, found: Vec<str>) -> (Vec<Choice>, u32) needs { Bar } {
+    let choices: Vec<Choice> = []
+    let y = heading(mut choices, LOOK_TITLE, "theme")
+    y = add_chips(mut choices, y, "theme", themes)
+    y = heading(mut choices, y, "accent")
+    // The theme's own first, which is no color of ours.
+    let colors: [(str, u32); 7] = [("", RED), ("#e8590c", 0xe8590c), ("#c99700", 0xc99700), ("#1f9d63", 0x1f9d63), ("#2378d9", 0x2378d9), ("#7c4dff", 0x7c4dff), ("#d6336c", 0xd6336c)]
+    let x: u32 = 14
+    for (value, color) in colors {
+        choices.push(Choice { kind: DOT, x: x, y: y, width: SWATCH, height: SWATCH, key: "accent", value: value.clone(), color: color })
+        x += SWATCH + 10
+    }
+    y += SWATCH + 10
+    y = heading(mut choices, y, "wallpaper")
+    choices.push(Choice { kind: WIDE, x: 8, y: y, width: LOOK_WIDTH - 16, height: CHIP_HEIGHT, key: "wallpaper", value: "", label: "the theme's" })
+    y += CHIP_HEIGHT
+    for path in found {
+        choices.push(Choice { kind: WIDE, x: 8, y: y, width: LOOK_WIDTH - 16, height: CHIP_HEIGHT, key: "wallpaper", value: path.clone(), label: file_name(path) })
+        y += CHIP_HEIGHT
+    }
+    y += 8
+    y = heading(mut choices, y, "task bar")
+    y = add_chips(mut choices, y, "dock", ["autohide", "always", "off"])
+    choices.push(Choice { kind: WIDE, x: 8, y: y + 4, width: LOOK_WIDTH - 16, height: CHIP_HEIGHT, key: "!edit", label: "edit the config file" })
+    (choices, y + CHIP_HEIGHT + 12)
+}
+
+/// The choice under the point, one more than its place, or 0.
+fn choice_at(choices: Vec<Choice>, x: u32, y: u32) -> u64 {
+    for i in 0..choices.len() {
+        let c = choices[i]
+        if c.kind != HEADING && x >= c.x && x < c.x + c.width && y >= c.y && y < c.y + c.height { return i + 1 }
+    }
+    0
+}
+
+/// Whether the config says what this choice would write.
+fn is_current(c: Choice, config: Config) -> bool {
+    if c.key == "theme" { return config.theme == c.value }
+    if c.key == "wallpaper" { return config.wallpaper == c.value }
+    if c.key == "dock" { return config.dock == c.value }
+    if c.key == "accent" { return if c.value.is_empty() { config.accent == RED } else { parse_color(c.value) == .Some(config.accent) } }
+    false
+}
+
+fn draw_look(choices: Vec<Choice>, height: u32, config: Config, under: u64) needs { Bar } {
+    card(0, 0, LOOK_WIDTH, height)
+    let _ = Bar.text(14, 8, std.bytes.of_str("appearance"), FOREGROUND)
+    Bar.rect(1, LOOK_TITLE - 6, LOOK_WIDTH - 2, 1, LINE)
+    for i in 0..choices.len() {
+        let c = choices[i]
+        let on = is_current(choices[i], config)
+        let over = under == i + 1
+        let label = std.bytes.of_str(choices[i].label)
+        if c.kind == HEADING {
+            let _ = Bar.small(c.x, c.y - 4, label, DIM)
+        } else if c.kind == CHIP {
+            Bar.round(c.x, c.y, c.width, c.height, 8, if on { config.accent } else if over { OFF } else { CONTROL })
+            let _ = Bar.text(c.x + 14, c.y, label, if on { ON_ACCENT } else { FOREGROUND })
+        } else if c.kind == DOT {
+            // A ring around the chosen one.
+            if on || over { Bar.round(c.x - 3, c.y - 3, c.width + 6, c.height + 6, 17, if on { FOREGROUND } else { OFF }) }
+            if on || over { Bar.round(c.x - 1, c.y - 1, c.width + 2, c.height + 2, 15, SURFACE) }
+            Bar.round(c.x, c.y, c.width, c.height, 14, c.color)
+        } else {
+            if on || over { Bar.round(c.x, c.y, c.width, c.height, 8, if over { CONTROL } else { CHOSEN }) }
+            let _ = Bar.text(c.x + 10, c.y, label, if on || over { FOREGROUND } else { DIM })
+            if on { Bar.round(c.x + c.width - 18, c.y + 11, 8, 8, 4, config.accent) }
+        }
+    }
+    Bar.commit()
+}
+
+/// What a new config file starts as: everything it can say.
+const TEMPLATE: str = "# theme = sello\n# accent = #dc1f3a\n# wallpaper = /path/to/picture.png\n# terminal = konsole\n# files = dolphin\n# dock = autohide\n# dock_pinned = org.kde.konsole, org.kde.dolphin, firefox\n# menu_pinned = firefox, org.kde.dolphin\n"
+
+fn config_path(home: str) -> str {
+    "$home/.config/clot/config"
+}
+
+fn read_config_text(home: str) -> str needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.read_text(config_path(home))?.clone()
+    } catch {
+        _ => TEMPLATE.clone()
+    }
+}
+
+fn write_config(home: str, text: str) needs { std.sys.Fs } {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(text)
+    try {
+        std.sys.Fs.make_dir_all("$home/.config/clot")?
+        std.sys.Fs.write(config_path(home), std.bytes.Bytes.into_vec(move bytes))?
+    } catch {
+        _ => {}
+    }
+}
+
+/// Writes the choice and takes the new look at once.
+fn choose_look(c: Choice, home: str, mut config: Config) needs { Bar, std.sys.Fs } {
+    if c.key == "!edit" {
+        if !has_file(config_path(home)) { write_config(home, TEMPLATE) }
+        let path = config_path(home)
+        Bar.spawn(std.bytes.of_str("${config.terminal} -e sh -c '$${EDITOR:-nano} \"$path\"'"))
+        Bar.close()
+        return
+    }
+    write_config(home, set_key(read_config_text(home), c.key, c.value))
+    config = parse_config(read_config_text(home))
+    apply_theme(load_theme(config, home))
+    Bar.redraw()
+}
+
+fn has_file(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        _ => false
+    }
+}
+
+fn run_appearance(start: Config) -> u8 needs { Bar, std.sys.Fs, std.sys.Env } {
+    let config = start.clone()
+    let home = std.sys.Env.var("HOME") ?? ""
+    let themes = theme_names(home)
+    let found = pictures(home)
+    // Widths need a surface to be measured on, so the chips are laid out on the first draw.
+    let (first, height) = choices_of(themes, found)
+    if Bar.open(AT_CORNER, LOOK_WIDTH, height + CHIP_HEIGHT) != 0 { return 1 }
+    let under: u64 = 0
+    let value: u32 = 0
+    let extra: u32 = 0
+    loop {
+        let event = Bar.next(mut value, mut extra)
+        if event == EVENT_DRAW {
+            let (choices, tall) = choices_of(themes, found)
+            draw_look(choices, tall, config, under)
+        } else if event == EVENT_HOVER || event == EVENT_DRAG {
+            let (choices, _) = choices_of(themes, found)
+            let at = choice_at(choices, value, extra)
+            if at != under {
+                under = at
+                Bar.redraw()
+            }
+        } else if event == EVENT_CLICK {
+            let (choices, _) = choices_of(themes, found)
+            let at = choice_at(choices, value, extra)
+            if at > 0 { choose_look(choices[at - 1], home, mut config) }
+        } else if event == EVENT_KEY {
+            let (choices, _) = choices_of(themes, found)
+            if value == KEY_ESCAPE {
+                Bar.close()
+            } else if value == KEY_RETURN || value == KEY_KEYPAD_ENTER {
+                if under > 0 { choose_look(choices[under - 1], home, mut config) }
+            } else if value == KEY_DOWN || value == KEY_RIGHT || value == KEY_UP || value == KEY_LEFT {
+                let forward = value == KEY_DOWN || value == KEY_RIGHT
+                under = next_choice(choices, under, forward)
+                Bar.redraw()
+            }
+        } else if event == EVENT_SCROLL {
+            // Nothing to scroll.
+        } else {
+            break
+        }
+        continue()
+    }
+    0
+}
+
+/// The next thing that can be chosen, skipping the headings.
+fn next_choice(choices: Vec<Choice>, from: u64, forward: bool) -> u64 {
+    let at = from
+    for _ in 0..choices.len() {
+        at = if forward { at % choices.len() + 1 } else if at <= 1 { choices.len() } else { at - 1 }
+        if choices[at - 1].kind != HEADING { return at }
+    }
+    from
+}
+
+test "writes one key and leaves the rest of the file alone" {
+    let text = "# theme = sello\nterminal = alacritty\ntheme = sello\n"
+    assert set_key(text, "theme", "gota") == "# theme = sello\nterminal = alacritty\ntheme = gota\n"
+    assert set_key(text, "theme", "") == "# theme = sello\nterminal = alacritty\n"
+    assert set_key("", "dock", "off") == "dock = off\n"
+}

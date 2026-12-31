@@ -163,7 +163,8 @@ which produces an `EVENT_TICK`.
 ## Speed
 
 - Measure first: `./wm --bench x` in `compositor/` times drawing on a made-up desktop, and
-  prints a number for each picture, so a faster way can be checked to draw the same.
+  prints a number for each picture, so a faster way can be checked to draw the same. Times
+  vary a lot: alternate old and new builds and compare the best of a dozen runs each.
 - `blood build` already optimizes (`--dev` does not). `--lto full` (needs `lld`) made fading
   twice as fast and dragging a quarter faster. `BLOOD_CPU=native` added nothing.
 - One pixel at a time through `read_word`, `write_word` or `Vec.push` cost ten times more
@@ -221,6 +222,18 @@ which produces an `EVENT_TICK`.
 - `WM_CLICK` takes several gestures separated by commas, a second apart. To wait, click on
   empty desktop.
 
+## Themes
+
+- Blood names colors by number (`0x01000000` and up) and `set_color` in `bar.c` looks them
+  up. `theme.blood` and `compositor/skin.blood` read the same files: change both.
+- Pieces that stay up (modes 0, 2, 3 and 4) get `EVENT_THEME` when the config changes. Menus
+  (5 and 6) get `EVENT_HOVER` and `EVENT_DRAG`. Every loop ends on an event it does not know,
+  so a new event must be handled in each loop that can receive it.
+- To switch a theme by hand, write the config file: the edit of a theme file alone is not
+  noticed.
+- `Bar.text_width` also works between frames, to find what was clicked.
+- Surfaces with alpha arrive premultiplied, and the compositor blends their soft edges.
+
 ## Snapping
 
 - `compositor/snap.blood`: a snapped window keeps its free size in the float fields, like a
@@ -273,6 +286,9 @@ It needs a compositor that lists windows, which KWin does not. Run a headless la
 - `WM_CLICK` only presses the left button, and it types nothing. A click on empty desktop
   closes an open panel, so do not use one there to wait.
 - Fake `nmcli` the same way. Names of networks and devices never go through a shell.
+- For the battery panel fake `busctl` (brightness) and `powerprofilesctl` too, or a test
+  changes the real screen and power mode.
+- `WM_CLICK="x y 0"` only moves the pointer: use it to wait with a panel open.
 
 ## Testing notifications
 

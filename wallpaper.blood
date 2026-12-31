@@ -1,9 +1,6 @@
 /// Wallpaper: the mark, large and very faint, off center to the right.
 namespace clot
 
-const FAINT_RING: u32 = 0x1a1a1c
-const FAINT_CLOT: u32 = 0x2a0c12
-
 /// Top left corner and side of the mark on a screen of this size.
 fn seal_place(width: u32, height: u32) -> (u32, u32, u32) {
     let side = (if width < height { width } else { height }) / 10 * 7
@@ -12,21 +9,32 @@ fn seal_place(width: u32, height: u32) -> (u32, u32, u32) {
     (x, (height - side) / 2, side)
 }
 
-fn draw_wallpaper(width: u32, height: u32) needs { Bar } {
+/// A picture if the theme or the config name one that can be read, the mark otherwise.
+fn draw_wallpaper(width: u32, height: u32, picture: str) needs { Bar } {
     Bar.rect(0, 0, width, height, BACKGROUND)
-    let at = seal_place(width, height)
-    Bar.seal(at.0, at.1, at.2, FAINT_RING, FAINT_CLOT)
+    if picture.is_empty() || Bar.picture(std.bytes.of_str(picture)) == 0 {
+        let at = seal_place(width, height)
+        Bar.seal(at.0, at.1, at.2, FAINT_RING, FAINT_CLOT)
+    }
     Bar.commit()
 }
 
-fn run_wallpaper() -> u8 needs { Bar } {
+fn run_wallpaper(config: Config) -> u8 needs { Bar, std.sys.Fs, std.sys.Env } {
     if Bar.open(2, 0, 0) != 0 { return 1 }
+    let home = std.sys.Env.var("HOME") ?? ""
+    let picture = follow_theme(config, home).wallpaper.clone()
     let width: u32 = 0
     let height: u32 = 0
+    let value: u32 = 0
+    let extra: u32 = 0
     loop {
-        let event = Bar.next(mut width, mut height)
+        let event = Bar.next(mut value, mut extra)
         if event == EVENT_DRAW {
-            draw_wallpaper(width, height)
+            width = value
+            height = extra
+            draw_wallpaper(width, height, picture)
+        } else if event == EVENT_THEME {
+            picture = follow_theme(load_config(), home).wallpaper.clone()
         } else if event == EVENT_CLOSED {
             // Clicks, keys and the wheel mean nothing here; only being closed ends it.
             break

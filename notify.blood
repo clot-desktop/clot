@@ -76,8 +76,11 @@ fn draw_notes(notes: Vec<Note>, config: Config) needs { Bar } {
     Bar.commit()
 }
 
-fn run_notifications(config: Config) -> u8 needs { Bar } {
+fn run_notifications(start: Config) -> u8 needs { Bar, std.sys.Fs, std.sys.Env } {
+    let config = start.clone()
     if Bar.open(3, 0, 0) != 0 { return 1 }
+    let home = std.sys.Env.var("HOME") ?? ""
+    follow_theme(config, home)
     let notes: Vec<Note> = []
     let value: u32 = 0
     let extra: u32 = 0
@@ -86,6 +89,9 @@ fn run_notifications(config: Config) -> u8 needs { Bar } {
         if event == EVENT_DRAW {
             draw_notes(notes, config)
             continue()
+        } else if event == EVENT_THEME {
+            config = load_config()
+            follow_theme(config, home)
         } else if event == EVENT_NOTE {
             let until = if extra == 0 { 0 } else { Bar.now_ms() + extra.to_u64() }
             let note = Note { id: value, summary: note_text(0), body: note_text(1), until: until }

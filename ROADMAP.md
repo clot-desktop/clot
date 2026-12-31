@@ -10,7 +10,9 @@ by how much it shows in daily use. It all targets Clot's own compositor.
 - [ ] The pointer takes the app's shape: text, hand, resize
 - [ ] Alt+Tab with a list of windows
 - [ ] Special (Fn) keys: volume, mute, microphone, brightness, media, airplane mode, screenshot
-- [ ] Volume and brightness sliders: any value, no fixed levels; keys step 1% and speed up when held
+- [x] Volume and brightness sliders: any value, no fixed levels, in a panel under the battery and
+      volume icons, with the battery's state and the power mode
+- [ ] Volume and brightness keys that step 1% and speed up when held
 - [ ] An on-screen indicator while they change
 - [ ] Screenshots: the whole screen or a region
 - [ ] A prompt for the administrator password, and apps that start on login
@@ -22,14 +24,16 @@ by how much it shows in daily use. It all targets Clot's own compositor.
 
 ## 3. Themes
 
-- [ ] One theme file used by the bar, dock, menus, notifications and window frames
-- [ ] Colors, wallpaper (your image or the clot), font, corners, transparency and animations
-- [ ] Bundled themes `sello` (default) and `gota`, as in [DESIGN.md](DESIGN.md), applied
-      without restarting
-- [ ] Your own themes, with no programming: a folder in `~/.config/clot/themes/` holding a
-      text file and its images
-- [ ] A guide to every option and a template to copy; anything missing or wrong in a theme
-      falls back to the default
+- [x] One theme file used by the bar, dock, menus, notifications and window frames
+- [x] Colors, wallpaper (your image or the clot), corners and a floating or edge-to-edge bar
+- [ ] Font, transparency and animations
+- [x] Bundled themes `sello` (default) and `gota`, applied without restarting
+- [ ] The rest of `gota` as in [DESIGN.md](DESIGN.md): uppercase labels, the shorter bar, the
+      hatched sliders and the start menu with categories
+- [x] Your own themes, with no programming: a folder in `~/.config/clot/themes/` holding a
+      text file and its images; what is missing or wrong falls back to the default
+- [x] A guide to every option and a template to copy (in the README)
+- [x] An appearance panel: theme, accent, wallpaper and task bar
 - [ ] Install a theme from a folder or a git repository, and a repository in `clot-desktop`
       where people add theirs
 
@@ -45,7 +49,8 @@ by how much it shows in daily use. It all targets Clot's own compositor.
       when minimized; title bar buttons that answer the pointer
 - [x] Menus and panels that drop from where they belong, and notifications that slide in
       from the side
-- [ ] Windows that fade out on closing, and a response to the pointer on the bar and the dock
+- [x] A task bar of icons only, which answers the pointer
+- [ ] Windows that fade out on closing, and a response to the pointer on the top bar
 
 ## 5. Screens, scaling and keyboard
 

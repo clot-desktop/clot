@@ -107,10 +107,6 @@ const LAYERS: u32 = 4
 /// Space around windows, and the frame drawn inside it.
 const GAP: u32 = 6
 const BORDER: u32 = 1
-const FOCUSED: u32 = 0xdc1f3a
-const UNFOCUSED: u32 = 0x2a2a30
-/// The thin line around a window.
-const EDGE: u32 = 0x45454f
 
 /// Where a frame is being composed. Nothing outside `clip` is touched.
 @derive(Copy)
@@ -408,8 +404,11 @@ fn paint_scaled(sf: Surface, from: Area, to: Area, screen: Screen) needs { Sys, 
             let _ = Sys.copy_words(screen.pixels + row * 4, line.view_of())
         } else {
             for x in 0..line.len() {
-                if skip_clear && line[x] < 0x01000000 { continue }
-                set_pixel(screen, row + x, line[x], screen.alpha)
+                if !skip_clear {
+                    set_pixel(screen, row + x, line[x], screen.alpha)
+                } else if line[x] >= 0x01000000 {
+                    set_clear_pixel(screen, row + x, line[x])
+                }
             }
         }
     }
@@ -461,39 +460,42 @@ fn contains(a: Area, b: Area) -> bool {
 
 /// The frame of a window: its border and title bar, and what shows through under the
 /// round corners of the app's area.
-fn paint_frame(sf: Surface, area: Area, focused: bool, hover: u32, screen: Screen) needs { Sys, std.Unsafe } {
+fn paint_frame(sf: Surface, area: Area, focused: bool, hover: u32, skin: Skin, screen: Screen) needs { Sys, std.Unsafe } {
     let title: u32 = if sf.decorated { TITLE } else { 0 }
     let frame = Area { x: less(area.x, BORDER), y: less(area.y, title + BORDER), width: area.width + BORDER * 2, height: area.height + title + BORDER * 2 }
-    let edge = if focused { EDGE } else { UNFOCUSED }
+    // The focused window's border is its rule, a step lighter.
+    let edge = if focused { mix(skin.rule, skin.text, 35) & 0xffffff } else { skin.rule }
+    let corner = skin.corners
+    let inner = less(corner, BORDER)
     let under = area.y + area.height
-    let low = less(under, INNER_CORNER)
+    let low = less(under, inner)
     // The border and corners, not the middle: fading, the app's area must not tint.
     let strips: [Area; 6] = [
         Area { x: frame.x, y: frame.y, width: frame.width, height: less(area.y, frame.y) }
         Area { x: frame.x, y: area.y, width: BORDER, height: less(low, area.y) }
         Area { x: area.x + area.width, y: area.y, width: BORDER, height: less(low, area.y) }
-        Area { x: frame.x, y: low, width: CORNER, height: less(under, low) }
-        Area { x: less(area.x + area.width, INNER_CORNER), y: low, width: CORNER, height: less(under, low) }
+        Area { x: frame.x, y: low, width: corner, height: less(under, low) }
+        Area { x: less(area.x + area.width, inner), y: low, width: corner, height: less(under, low) }
         Area { x: frame.x, y: under, width: frame.width, height: BORDER }
     ]
     // Where the two bottom corners meet in a narrow window, the second is left out.
     for i in 0..6 {
-        if i == 4 && area.width < CORNER * 2 { continue }
-        fill_rounded(screen, frame, CORNER, true, strips[i], edge)
+        if i == 4 && area.width < corner * 2 { continue }
+        fill_rounded(screen, frame, corner, true, strips[i], edge)
     }
     // An app with its own title bar gets its top corners cut as well.
     if !sf.decorated {
-        let high = Area { x: area.x, y: area.y, width: INNER_CORNER, height: INNER_CORNER }
-        let other = Area { x: less(area.x + area.width, INNER_CORNER), y: area.y, width: INNER_CORNER, height: INNER_CORNER }
-        fill_rounded(screen, frame, CORNER, true, high, edge)
-        fill_rounded(screen, frame, CORNER, true, other, edge)
+        let high = Area { x: area.x, y: area.y, width: inner, height: inner }
+        let other = Area { x: less(area.x + area.width, inner), y: area.y, width: inner, height: inner }
+        fill_rounded(screen, frame, corner, true, high, edge)
+        fill_rounded(screen, frame, corner, true, other, edge)
         return
     }
     let bar = Area { x: area.x, y: less(area.y, TITLE), width: area.width, height: TITLE }
     // Taller than the bar, so that only its top is round.
-    fill_rounded(screen, Area { x: bar.x, y: bar.y, width: bar.width, height: TITLE + INNER_CORNER }, INNER_CORNER, true, bar, if focused { BAR_COLOR } else { BAR_IDLE })
-    fill(screen, Area { x: area.x, y: less(area.y, 1), width: area.width, height: 1 }, BAR_RULE)
-    draw_title(sf, area, focused, hover, screen)
+    fill_rounded(screen, Area { x: bar.x, y: bar.y, width: bar.width, height: TITLE + inner }, inner, true, bar, if focused { skin.bar } else { skin.bar_idle })
+    fill(screen, Area { x: area.x, y: less(area.y, 1), width: area.width, height: 1 }, skin.rule)
+    draw_title(sf, area, focused, hover, skin, screen)
 }
 
 /// What the app shows, in its area of the window.
@@ -537,6 +539,19 @@ fn set_pixel(screen: Screen, at: u64, color: u32, alpha: u32) needs { Sys, std.U
     }
 }
 
+/// A pixel of a surface with alpha, which comes already multiplied by it: the soft edge of
+/// a round corner lets what is under it show.
+fn set_clear_pixel(screen: Screen, at: u64, pixel: u32) needs { Sys, std.Unsafe } {
+    if pixel >= 0xff000000 {
+        set_pixel(screen, at, pixel, screen.alpha)
+    } else {
+        let under = read_word(screen.pixels, at)
+        let rest = 255 - pixel / 0x1000000
+        let through = mix(0, under, rest + rest / 128)
+        set_pixel(screen, at, 0xff000000 | ((pixel & 0xffffff) + (through & 0xffffff)), screen.alpha)
+    }
+}
+
 /// One pixel, `cover` out of 256.
 fn blend(screen: Screen, x: u32, y: u32, color: u32, cover: u32) needs { Sys, std.Unsafe } {
     let part = visible_part(screen, Area { x: x, y: y, width: 1, height: 1 })
@@ -575,8 +590,11 @@ fn paint(sf: Surface, area: Area, from_x: u32, from_y: u32, screen: Screen) need
         } else {
             for x in 0..line.len() {
                 let pixel = line[x]
-                if skip_clear && pixel < 0x01000000 { continue }
-                set_pixel(screen, row + x, pixel, screen.alpha)
+                if !skip_clear {
+                    set_pixel(screen, row + x, pixel, screen.alpha)
+                } else if pixel >= 0x01000000 {
+                    set_clear_pixel(screen, row + x, pixel)
+                }
             }
         }
     }

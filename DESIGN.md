@@ -3,9 +3,9 @@
 A near-black desktop with one red, set in a monospace face. It belongs to the same family as
 [Blood](https://blood-lang.org) but has a mark of its own: never use Blood's drop or wordmark.
 
-This is the target. So far the bar, dock, menus, panels, notifications, wallpaper and most of
-the motion follow `sello`, and so do window frames. Themes, sliders and the settings
-pages are still to come.
+This is the target. So far the bar, dock, menus, panels, notifications, wallpaper, window
+frames and most of the motion follow `sello`. `gota` has its colors, square corners, edge to
+edge bar and bare window buttons; the rest of it, and the settings app, are still to come.
 
 ## One mark, two themes
 
@@ -83,6 +83,8 @@ Anything clickable is at least 28 x 28, even when it looks smaller.
 ## Pieces
 
 - **Window buttons:** minimize, maximize, close, in that order, on the right. Only close is red.
+- **Task bar:** icons only. A short line of accent under the focused window's, a dot under the
+  other running ones.
 - **Sliders** (volume, brightness): continuous, with the value in percent beside them.
 - **Wallpaper:** the mark, large and very faint, off center to the right.
 - **Icons:** simple line or solid shapes in `text` or `dim`; red only when something needs
@@ -120,8 +122,11 @@ once. All of it can be turned off.
 
 ## What a theme can change
 
-The colors and measures above, the font, the wallpaper, the style of window buttons, sliders
-and the chosen row, and animations. The token names are the keys of a theme file, and
-anything missing falls back to `sello`.
+Today: every color in the table above (the token names are the keys of a theme file), the
+radius of windows and panels, whether the bar floats, and the wallpaper. Anything missing
+falls back to `sello`. A theme with square corners also gets bare window buttons.
+
+Still to come: the measures above, the font, the style of sliders and of the chosen row, and
+animations.
 
 The mark keeps its shape in every theme.

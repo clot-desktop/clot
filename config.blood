@@ -4,7 +4,12 @@ namespace clot
 pub struct Config {
     terminal: str = "konsole"
     files: str = "dolphin"
-    accent: u32 = 0xdc1f3a
+    /// A color of its own, or the theme's.
+    accent: u32 = RED
+    /// `sello`, `gota`, or a folder in `~/.config/clot/themes`.
+    theme: str = "sello"
+    /// A picture for the wallpaper, instead of the theme's.
+    wallpaper: str = ""
     /// The task bar: `autohide`, `always` or `off`.
     dock: str = "autohide"
     /// Milliseconds before it hides again.
@@ -61,6 +66,8 @@ fn parse_config(text: str) -> Config {
         if key == "dock_pinned" { config.dock_pinned = value.clone() }
         if key == "menu_pinned" { config.menu_pinned = value.clone() }
         if value.is_empty() { continue }
+        if key == "theme" { config.theme = value.clone() }
+        if key == "wallpaper" { config.wallpaper = value.clone() }
         if key == "terminal" { config.terminal = value.clone() }
         if key == "files" { config.files = value.clone() }
         if key == "accent" {

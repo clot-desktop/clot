@@ -223,7 +223,8 @@ fn reach(item: Item) -> Area {
 /// Only what is fully there hides anything.
 fn cover_of(clients: Vec<Client>, item: Item) -> Area {
     if item.shade < 256 { return nothing() }
-    let solid = solid_part(item.mask, INNER_CORNER, item.round_top)
+    // Whatever the theme, this much of a window is solid.
+    let solid = solid_part(item.mask, MOST_CORNERS - BORDER, item.round_top)
     for c in clients {
         if c.id != item.client { continue }
         for sf in c.surfaces {
@@ -252,10 +253,10 @@ fn draw_content(sf: Surface, item: Item, screen: Screen) needs { Sys, std.Unsafe
     }
 }
 
-fn draw_item(clients: Vec<Client>, item: Item, whole: Screen) needs { Sys, std.Unsafe } {
+fn draw_item(clients: Vec<Client>, item: Item, skin: Skin, whole: Screen) needs { Sys, std.Unsafe } {
     let screen = Screen { pixels: whole.pixels, width: whole.width, height: whole.height, clip: whole.clip, alpha: item.shade }
     if item.kind == OUTLINE {
-        paint_preview(item.area, screen)
+        paint_preview(item.area, skin, screen)
         return
     }
     for c in clients {
@@ -267,10 +268,11 @@ fn draw_item(clients: Vec<Client>, item: Item, whole: Screen) needs { Sys, std.U
                 continue
             }
             // Most redraws are inside the app's area: the frame and title are not touched then.
-            if item.kind == WINDOW_ITEM && !contains(solid_part(item.mask, INNER_CORNER, item.round_top), screen.clip) {
-                paint_frame(sf, item.mask, item.focused, item.hover, screen)
+            let corner = less(skin.corners, BORDER)
+            if item.kind == WINDOW_ITEM && !contains(solid_part(item.mask, corner, item.round_top), screen.clip) {
+                paint_frame(sf, item.mask, item.focused, item.hover, skin, screen)
             }
-            for piece in rounded_pieces(item.mask, INNER_CORNER, item.round_top, screen.clip) {
+            for piece in rounded_pieces(item.mask, corner, item.round_top, screen.clip) {
                 draw_content(sf, item, Screen { pixels: screen.pixels, width: screen.width, height: screen.height, clip: piece.clip, alpha: screen.alpha * piece.cover / 256 })
             }
         }
@@ -294,7 +296,7 @@ const SPLITS: u32 = 6
 
 /// Paints `rect`, starting at the highest thing that hides what is under it there, so that
 /// covered things are not painted at all.
-fn compose_rect(clients: Vec<Client>, scene: Vec<Item>, whole: Screen, rect: Area, depth: u32) needs { Sys, std.Unsafe } {
+fn compose_rect(clients: Vec<Client>, scene: Vec<Item>, skin: Skin, whole: Screen, rect: Area, depth: u32) needs { Sys, std.Unsafe } {
     let screen = Screen { pixels: whole.pixels, width: whole.width, height: whole.height, clip: rect }
     if depth < SPLITS {
         let i = scene.len()
@@ -304,11 +306,11 @@ fn compose_rect(clients: Vec<Client>, scene: Vec<Item>, whole: Screen, rect: Are
             if is_empty(cover) { continue }
             let inside = Screen { pixels: whole.pixels, width: whole.width, height: whole.height, clip: cover }
             for j in i..scene.len() {
-                if !is_empty(overlap(reach(scene[j]), cover)) { draw_item(clients, scene[j], inside) }
+                if !is_empty(overlap(reach(scene[j]), cover)) { draw_item(clients, scene[j], skin, inside) }
             }
             // What is left around it may be hidden by something lower.
             for part in around(rect, cover) {
-                if !is_empty(part) { compose_rect(clients, scene, whole, part, depth + 1) }
+                if !is_empty(part) { compose_rect(clients, scene, skin, whole, part, depth + 1) }
             }
             return
         }
@@ -316,14 +318,14 @@ fn compose_rect(clients: Vec<Client>, scene: Vec<Item>, whole: Screen, rect: Are
     fill(screen, rect, BACKGROUND)
     for item in scene {
         if is_empty(overlap(reach(item), rect)) { continue }
-        draw_item(clients, item, screen)
+        draw_item(clients, item, skin, screen)
     }
 }
 
 /// Paints the scene inside the screen's clip.
-fn compose(clients: Vec<Client>, scene: Vec<Item>, screen: Screen) needs { Sys, std.Unsafe } {
+fn compose(clients: Vec<Client>, scene: Vec<Item>, skin: Skin, screen: Screen) needs { Sys, std.Unsafe } {
     let bounds = Area { x: 0, y: 0, width: screen.width, height: screen.height }
-    compose_rect(clients, scene, screen, overlap(screen.clip, bounds), 0)
+    compose_rect(clients, scene, skin, screen, overlap(screen.clip, bounds), 0)
 }
 
 /// Painted the same way at the same place. What it shows is told apart by its damage.
@@ -386,7 +388,7 @@ fn redraw(mut d: Desktop, screen: Screen, all: bool) -> Vec<Area> needs { Sys, s
     }
     for c in mut d.clients { forget_changes(mut c) }
     for rect in rects {
-        compose(d.clients, scene, Screen { pixels: screen.pixels, width: screen.width, height: screen.height, clip: rect })
+        compose(d.clients, scene, d.skin, Screen { pixels: screen.pixels, width: screen.width, height: screen.height, clip: rect })
     }
     d.scene = scene
     rects
@@ -450,9 +452,9 @@ test "skipping what is covered paints the same picture" {
                     }
                     let scene = scene_of(d.clients, d.seat.window)
                     // Never split: everything is painted, bottom to top.
-                    compose_rect(d.clients, scene, plain, Area { x: 0, y: 0, width: BENCH_WIDTH, height: BENCH_HEIGHT }, SPLITS)
+                    compose_rect(d.clients, scene, d.skin, plain, Area { x: 0, y: 0, width: BENCH_WIDTH, height: BENCH_HEIGHT }, SPLITS)
                     for i in 0..scene.len() { scene[i].cover = cover_of(d.clients, scene[i]) }
-                    compose(d.clients, scene, quick)
+                    compose(d.clients, scene, d.skin, quick)
                     let wrong: u64 = 0
                     for i in 0..bytes / 4 {
                         if read_word(quick.pixels, i) != read_word(plain.pixels, i) { wrong += 1 }

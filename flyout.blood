@@ -25,6 +25,8 @@ struct Panel {
     /// The row whose password is being typed.
     asking: str = ""
     secret: str = ""
+    /// One more than the line under the pointer, or 0.
+    under: u64 = 0
 }
 
 /// What a command prints, or "". `line` holds the program and its arguments, one per line;
@@ -237,7 +239,7 @@ fn draw_flyout(panel: Panel, pairing: bool, accent: u32) needs { Bar } {
     let y = HEIGHT + 1
     for n in 0..shown(panel) {
         let row = panel.rows[panel.scroll + n]
-        if row.active { Bar.round(6, y + 1, FLYOUT_WIDTH - 12, HEIGHT - 2, 8, CHOSEN) }
+        if row.active || panel.under == n + 1 { Bar.round(6, y + 1, FLYOUT_WIDTH - 12, HEIGHT - 2, 8, if panel.under == n + 1 { CONTROL } else { CHOSEN }) }
         label(PADDING, y, short(row.name), if row.active { FOREGROUND } else { DIM })
         let right = FLYOUT_WIDTH - PADDING
         if panel.wifi {
@@ -274,7 +276,11 @@ fn draw_flyout(panel: Panel, pairing: bool, accent: u32) needs { Bar } {
         label(PADDING, y, notice, DIM)
         y += HEIGHT
     }
-    if pairing { label(PADDING, y, "+ pair a new device", DIM) }
+    if pairing {
+        let on_it = panel.under == shown(panel) + 1
+        if on_it { Bar.round(6, y + 1, FLYOUT_WIDTH - 12, HEIGHT - 2, 8, CONTROL) }
+        label(PADDING, y, "+ pair a new device", if on_it { FOREGROUND } else { DIM })
+    }
     Bar.commit()
 }
 
@@ -346,6 +352,12 @@ fn run_flyout(wifi: bool, config: Config) -> u8 needs { Bar, std.sys.Fs, std.sys
             draw_flyout(panel, pairing, config.accent)
         } else if event == EVENT_CLICK {
             click_flyout(mut panel, pairing, value, extra)
+        } else if event == EVENT_HOVER || event == EVENT_DRAG {
+            let line: u64 = if extra > HEIGHT { ((extra - HEIGHT - 1) / HEIGHT).to_u64() + 1 } else { 0 }
+            if line != panel.under {
+                panel.under = line
+                Bar.redraw()
+            }
         } else if event == EVENT_SCROLL {
             if extra == 1 {
                 if panel.scroll > 0 { panel.scroll -= 1 }

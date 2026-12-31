@@ -8,8 +8,8 @@ const MENU_ROW: u32 = 32
 /// The most entries a list shows at once.
 const ROWS: u64 = 10
 
-/// Where a menu goes: the middle of the screen, or under the `clot` button.
-const AT_CENTER: u32 = 1
+/// Where a menu goes: under the right end of the bar, or under the `clot` button.
+const AT_PANEL: u32 = 5
 const AT_CORNER: u32 = 6
 
 const KEY_BACKSPACE: u32 = 0xff08
@@ -146,6 +146,11 @@ fn draw_menu(apps: Vec<App>, found: Vec<u64>, query: str, selected: u64, armed: 
     card(0, 0, WIDTH, menu_height(rows))
     Bar.rect(1, MENU_HEADER - 6, WIDTH - 2, 1, LINE)
     mark(PADDING + 2, (MENU_HEADER - 6 - MARK) / 2)
+    // Entries line up after their icons, when any has one.
+    let drawn = false
+    for app in apps {
+        if app.icon.starts_with(".") || app.icon.starts_with("#") { drawn = true }
+    }
     let start = PADDING + MARK + 14
     let typed = Bar.text(start, 5, std.bytes.of_str(query), FOREGROUND)
     Bar.rect(start + typed + 1, 12, 2, 16, accent)
@@ -159,9 +164,15 @@ fn draw_menu(apps: Vec<App>, found: Vec<u64>, query: str, selected: u64, armed: 
             let y = MENU_HEADER + row.to_u32() * MENU_ROW
             if i == selected { Bar.round(8, y, WIDTH - 16, MENU_ROW, 8, CHOSEN) }
             let name = lower(apps[found[i]].name)
-            let _ = Bar.text(PADDING + 8, y + 1, std.bytes.of_str(name), if i == selected { FOREGROUND } else { DIM })
+            let color = if i == selected { FOREGROUND } else { DIM }
+            let left = PADDING + 8
+            if drawn {
+                icon_at(left, y + 9, apps[found[i]].icon, color)
+                left += 28
+            }
+            let _ = Bar.text(left, y + 1, std.bytes.of_str(name), color)
             if armed == found[i] + 1 {
-                let again = std.bytes.of_str("press enter again")
+                let again = std.bytes.of_str("again to confirm")
                 let _ = Bar.small(WIDTH - PADDING - 8 - Bar.small_width(again), y + 1, again, RED_TEXT)
             }
         }
@@ -211,7 +222,7 @@ fn run_menu(place: u32, apps: Vec<App>, hint: str, rows: u64, accent: u32) -> u8
                     pick(apps, found, i, mut armed)
                 }
             }
-        } else if event == EVENT_HOVER {
+        } else if event == EVENT_HOVER || event == EVENT_DRAG {
             if menu_entry_at(extra, first_row(selected, rows), rows) is .Some(i) {
                 if i < found.len() && i != selected {
                     selected = i
@@ -253,16 +264,16 @@ fn run_menu(place: u32, apps: Vec<App>, hint: str, rows: u64, accent: u32) -> u8
 
 fn power_entries() -> Vec<App> {
     [
-        App { name: "suspend", exec: "systemctl suspend" }
+        App { name: "suspend", exec: "systemctl suspend", icon: MOON }
         // Our own window manager is stopped by killing it; labwc has a command.
-        App { name: "log out", exec: "if [ -n \"$$CLOT_WM_PID\" ]; then kill \"$$CLOT_WM_PID\"; else labwc --exit; fi", confirm: true }
-        App { name: "restart", exec: "systemctl reboot", confirm: true }
-        App { name: "shut down", exec: "systemctl poweroff", confirm: true }
+        App { name: "log out", exec: "if [ -n \"$$CLOT_WM_PID\" ]; then kill \"$$CLOT_WM_PID\"; else labwc --exit; fi", confirm: true, icon: LEAVE }
+        App { name: "restart", exec: "systemctl reboot", confirm: true, icon: AGAIN }
+        App { name: "shut down", exec: "systemctl poweroff", confirm: true, icon: POWER }
     ]
 }
 
 fn run_power(config: Config) -> u8 needs { Bar } {
-    run_menu(AT_CENTER, power_entries(), "power", 4, config.accent)
+    run_menu(AT_PANEL, power_entries(), "power", 4, config.accent)
 }
 
 test "anything that ends the session asks twice" {

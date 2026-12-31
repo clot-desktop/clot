@@ -1,0 +1,132 @@
+/// The colors and corners windows are framed with, from the chosen theme. The rest of the
+/// desktop reads the same files (`theme.blood` in the root package).
+namespace wm
+
+/// The roundest corners a theme may ask for.
+const MOST_CORNERS: u32 = 16
+
+@derive(Copy)
+struct Skin {
+    /// Title bars, focused and not, and the line under them.
+    bar: u32 = 0x202024
+    bar_idle: u32 = 0x17171a
+    rule: u32 = 0x2a2a30
+    button: u32 = 0x2c2c32
+    text: u32 = 0xf2f2f2
+    dim: u32 = 0x8a8a8a
+    accent: u32 = 0xdc1f3a
+    accent_text: u32 = 0xff4258
+    corners: u32 = 12
+}
+
+fn built_in_skin(name: str) -> Skin {
+    if name == "gota" {
+        Skin { bar: 0x181818, bar_idle: 0x121212, rule: 0x262626, button: 0x2a2a2a, corners: 0 }
+    } else {
+        Skin {}
+    }
+}
+
+/// The value of `key` in a file of `key = value` lines, or "".
+fn value_of(text: str, key: str) -> str {
+    let found = ""
+    for line in text.lines() {
+        if line.starts_with("#") { continue }
+        let parts = line.split("=")
+        if parts.len() == 2 && parts[0].trim() == key { found = parts[1].trim().clone() }
+    }
+    found
+}
+
+/// `#rrggbb`, or `otherwise`.
+fn color_or(text: str, otherwise: u32) -> u32 {
+    if text.len() != 7 || !text.starts_with("#") { return otherwise }
+    let color: u32 = 0
+    for i in 1..7 {
+        let b = text.byte(i)
+        let digit = if b >= '0' && b <= '9' {
+            b - '0'
+        } else if b >= 'a' && b <= 'f' {
+            b - 'a' + 10
+        } else if b >= 'A' && b <= 'F' {
+            b - 'A' + 10
+        } else {
+            return otherwise
+        }
+        color = color * 16 + digit.to_u32()
+    }
+    color
+}
+
+fn corners_or(text: str, otherwise: u32) -> u32 {
+    try {
+        let n = std.num.parse_u64(text)?
+        if n <= MOST_CORNERS.to_u64() { n.to_u32() } else { otherwise }
+    } catch {
+        _ => otherwise
+    }
+}
+
+/// The skin of the theme's file, with the accent the config asks for on top.
+fn skin_from(config: str, theme: str) -> Skin {
+    let base = built_in_skin(value_of(config, "theme"))
+    let accent = color_or(value_of(theme, "accent"), base.accent)
+    let accent_text = color_or(value_of(theme, "accent_text"), base.accent_text)
+    let own = value_of(config, "accent")
+    if !own.is_empty() {
+        accent = color_or(own, accent)
+        accent_text = accent
+    }
+    Skin {
+        bar: color_or(value_of(theme, "raised"), base.bar)
+        bar_idle: color_or(value_of(theme, "surface"), base.bar_idle)
+        rule: color_or(value_of(theme, "line"), base.rule)
+        button: color_or(value_of(theme, "control"), base.button)
+        text: color_or(value_of(theme, "text"), base.text)
+        dim: color_or(value_of(theme, "dim"), base.dim)
+        accent: accent
+        accent_text: accent_text
+        corners: corners_or(value_of(theme, "corners"), base.corners)
+    }
+}
+
+fn read_or_empty(path: str) -> str needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.read_text(path)?.clone()
+    } catch {
+        _ => ""
+    }
+}
+
+fn load_skin() -> Skin needs { std.sys.Env, std.sys.Fs } {
+    let .Some(home) = std.sys.Env.var("HOME") else { return Skin {} }
+    let config = read_or_empty(std.path.join(home, ".config/clot/config"))
+    let name = value_of(config, "theme")
+    let theme = if name.is_empty() { "" } else { read_or_empty(std.path.join(home, ".config/clot/themes/$name/theme")) }
+    skin_from(config, theme)
+}
+
+fn same_skin(a: Skin, b: Skin) -> bool {
+    a.bar == b.bar && a.bar_idle == b.bar_idle && a.rule == b.rule && a.button == b.button && a.text == b.text && a.dim == b.dim && a.accent == b.accent && a.accent_text == b.accent_text && a.corners == b.corners
+}
+
+/// How often the files are read again, in milliseconds.
+const SKIN_EVERY_MS: u64 = 1000
+
+/// Takes a changed theme. True when the picture must be drawn again.
+fn follow_skin(mut d: Desktop, now: u64) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if d.skin_read != 0 && now < d.skin_read + SKIN_EVERY_MS { return false }
+    d.skin_read = now + 1
+    let skin = load_skin()
+    if same_skin(skin, d.skin) { return false }
+    d.skin = skin
+    true
+}
+
+test "the theme and the accent of the config shape the frames" {
+    assert same_skin(skin_from("", ""), Skin {})
+    let gota = skin_from("theme = gota\n", "")
+    assert gota.corners == 0 && gota.bar == 0x181818
+    let own = skin_from("theme = mine\naccent = #00ff00\n", "raised = #111111\ncorners = 40\n")
+    assert own.bar == 0x111111 && own.accent == 0x00ff00 && own.corners == 12
+}

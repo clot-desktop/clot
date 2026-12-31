@@ -156,6 +156,9 @@ struct Desktop {
     /// Room for the time, and when frame callbacks last went out.
     clock: u64 = 0
     last_frames: u64 = 0
+    /// How windows are framed, and when the theme was last read.
+    skin: Skin = Skin {}
+    skin_read: u64 = 0
     gpu: Gpu = Gpu {}
     preview: Preview = Preview {}
 }
@@ -301,6 +304,10 @@ fn serve(host_path: str, path: str, screenshot: str, click: str, debug: bool) ne
         let moving = animate_all(mut d.clients, d.seat, now)
         if animate_preview(mut d.preview, d.clients, d.seat, now) { moving = true }
         if moving { changed = true }
+        if follow_skin(mut d, now) {
+            changed = true
+            drawn = (0, 0)
+        }
         if changed && free_buffer(host) is .Some(i) {
             let screen = Screen { pixels: canvas, width: host.width, height: host.height }
             let rects = redraw(mut d, screen, drawn.0 != host.width || drawn.1 != host.height)
@@ -312,7 +319,7 @@ fn serve(host_path: str, path: str, screenshot: str, click: str, debug: bool) ne
                 frames += 1
                 if debug {
                     std.sys.Stdio.eprintln("frame $frames in buffer $i: ${rects.len()} parts, ${covered(rects)} pixels")
-                    let wrong = differences(d.clients, d.scene, screen, check)
+                    let wrong = differences(d.clients, d.scene, d.skin, screen, check)
                     if wrong > 0 { std.sys.Stdio.eprintln("damage check: $wrong pixels differ from a full redraw") }
                 }
                 if !screenshot.is_empty() { save(screen, screenshot)? }
@@ -324,7 +331,8 @@ fn serve(host_path: str, path: str, screenshot: str, click: str, debug: bool) ne
 
         let watched: Vec<i32> = [host.fd, listen_fd]
         for c in d.clients { watched.push(c.fd) }
-        let timeout: i32 = if moving || frames_waiting(d) { FRAME_MS.to_i32() } else if !script.is_empty() { 30 } else { -1 }
+        // Idle, it still wakes to notice a new theme.
+        let timeout: i32 = if moving || frames_waiting(d) { FRAME_MS.to_i32() } else if !script.is_empty() { 30 } else { 1000 }
         let ready = wait(set, watched.view_of(), timeout)
 
         if ready[0] {
@@ -359,9 +367,9 @@ fn covered(rects: Vec<Area>) -> u64 {
 }
 
 /// Composes everything into `check` and counts where the partial redraws drifted from it.
-fn differences(clients: Vec<Client>, scene: Vec<Item>, screen: Screen, check: u64) -> u64 needs { Sys, std.Unsafe } {
+fn differences(clients: Vec<Client>, scene: Vec<Item>, skin: Skin, screen: Screen, check: u64) -> u64 needs { Sys, std.Unsafe } {
     let bounds = Area { x: 0, y: 0, width: screen.width, height: screen.height }
-    compose(clients, scene, Screen { pixels: check, width: screen.width, height: screen.height, clip: bounds })
+    compose(clients, scene, skin, Screen { pixels: check, width: screen.width, height: screen.height, clip: bounds })
     let wrong: u64 = 0
     for i in 0..(screen.width * screen.height).to_u64() {
         if read_word(check, i) != read_word(screen.pixels, i) { wrong += 1 }

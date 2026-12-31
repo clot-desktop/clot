@@ -658,6 +658,10 @@ fn serve_screen(path: str, screenshot: str, seconds: u32, speeds: (u32, u32)) ->
         if animate_preview(mut d.preview, d.clients, d.seat, now) { moving = true }
         if moving { changed = true }
         note_motion(mut motion, moving, now)
+        if follow_skin(mut d, now) {
+            changed = true
+            everything = true
+        }
         // While a frame waits for the refresh, changes pile up and go out in the next one.
         if changed && visible && !view.pending {
             let started = now_us(clock)

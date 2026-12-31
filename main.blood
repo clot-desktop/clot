@@ -13,6 +13,11 @@ extern service Bar {
     fn small(x: u32, y: u32, s: [u8], rgb: u32) -> u32 = "bar_small"
     fn small_width(s: [u8]) -> u32 = "bar_small_width"
     fn redraw() = "bar_redraw"
+    fn color(token: u32, rgb: u32) = "bar_color"
+    fn corners(radius: u32) = "bar_corners"
+    fn float(on: u32) = "bar_float"
+    fn picture(path: [u8]) -> u32 = "bar_picture"
+    fn watch(path: [u8]) = "bar_watch"
     fn seal(x: u32, y: u32, size: u32, ring: u32, clot: u32) = "bar_seal"
     fn close() = "bar_close"
     fn spawn(cmd: [u8]) = "bar_spawn"
@@ -21,7 +26,6 @@ extern service Bar {
     fn resize(width: u32, height: u32) = "bar_resize"
     fn reserve(pixels: u32) = "bar_reserve"
     fn window_count() -> u32 = "bar_window_count"
-    fn window_name(i: u32, mut out: [u8]) -> u32 = "bar_window_name"
     fn window_flags(i: u32) -> u32 = "bar_window_flags"
     fn window_click(i: u32) = "bar_window_click"
     fn tray_count() -> u32 = "bar_tray_count"
@@ -55,6 +59,8 @@ struct State {
     bluetooth_end: u32 = 0
     volume_start: u32 = 0
     volume_end: u32 = 0
+    battery_start: u32 = 0
+    battery_end: u32 = 0
     power_start: u32 = 0
 }
 
@@ -72,6 +78,10 @@ const EVENT_HOVER: u32 = 9
 const EVENT_TRAY: u32 = 10
 /// A right click; `EVENT_CLICK` is the left one.
 const EVENT_MENU: u32 = 11
+/// The pointer moving with the left button down, in a panel.
+const EVENT_DRAG: u32 = 12
+/// The config file changed: the theme may have.
+const EVENT_THEME: u32 = 13
 
 /// A line of text, and a row of a panel.
 const HEIGHT: u32 = 30
@@ -84,19 +94,28 @@ const TRAY_ICON: u32 = 18
 /// On each side of a status icon, and between it and its number.
 const STATUS_PADDING: u32 = 9
 const LABEL_GAP: u32 = 6
-// The `sello` theme of DESIGN.md.
-const BACKGROUND: u32 = 0x0a0a0a
-const SURFACE: u32 = 0x17171a
-const LINE: u32 = 0x2a2a30
-const CONTROL: u32 = 0x2c2c32
-const CHOSEN: u32 = 0x2a2a30
-const FOREGROUND: u32 = 0xf2f2f2
-const DIM: u32 = 0x8a8a8a
-/// An icon of something that is off.
-const OFF: u32 = 0x484848
-const RED: u32 = 0xdc1f3a
+/// Colors are asked for by name: the theme says which each one is (see theme.blood).
+const BACKGROUND: u32 = 0x01000000
+const SURFACE: u32 = 0x01000001
+const RAISED: u32 = 0x01000002
+const LINE: u32 = 0x01000003
+const CONTROL: u32 = 0x01000004
+const CHOSEN: u32 = 0x01000005
+const FOREGROUND: u32 = 0x01000006
+const DIM: u32 = 0x01000007
+const RED: u32 = 0x01000008
 /// Red words: `RED` is too dark for small text.
-const RED_TEXT: u32 = 0xff4258
+const RED_TEXT: u32 = 0x01000009
+/// The mark on the wallpaper.
+const FAINT_RING: u32 = 0x0100000a
+const FAINT_CLOT: u32 = 0x0100000b
+/// An icon of something that is off.
+const OFF: u32 = 0x0100000c
+/// Inside a field to type in.
+const FIELD: u32 = 0x0100000d
+/// These two stay the same in every theme: the clot, and what is written on the accent.
+const CLOT_RED: u32 = 0xdc1f3a
+const ON_ACCENT: u32 = 0xf2f2f2
 
 /// Side of the small mark.
 const MARK: u32 = 18
@@ -104,7 +123,7 @@ const MARK: u32 = 18
 const PITCH: u32 = 2
 
 /// Which button is at `x`: 1 launcher, 2 terminal, 3 files, 4 volume, 5 power, 6 Bluetooth,
-/// 7 a background app, 8 the network, 0 none.
+/// 7 a background app, 8 the network, 9 the battery, 0 none.
 fn button_at(s: State, x: u32) -> u32 {
     if x < s.first_end {
         1
@@ -120,6 +139,8 @@ fn button_at(s: State, x: u32) -> u32 {
         8
     } else if x >= s.volume_start && x < s.volume_end {
         4
+    } else if x >= s.battery_start && x < s.battery_end {
+        9
     } else if s.power_start > 0 && x >= s.power_start {
         5
     } else {
@@ -144,7 +165,7 @@ fn gap(a: u32, b: u32) -> u32 {
 
 /// The Clot mark, small.
 fn mark(x: u32, y: u32) needs { Bar } {
-    Bar.seal(x, y, MARK, FOREGROUND, RED)
+    Bar.seal(x, y, MARK, FOREGROUND, CLOT_RED)
 }
 
 /// A panel with rounded corners and a thin border.
@@ -181,6 +202,7 @@ fn draw_status(width: u32, seconds: u32, status: Status, config: Config, mut s: 
     let x = s.power_start - Bar.text_width(std.bytes.of_str(time)) - STATUS_PADDING * 2
     let _ = Bar.text(x + STATUS_PADDING, BAR_TEXT, std.bytes.of_str(time), FOREGROUND)
 
+    s.battery_end = x
     if !status.battery.is_empty() {
         let percent: u32 = 0
         try {
@@ -195,6 +217,8 @@ fn draw_status(width: u32, seconds: u32, status: Status, config: Config, mut s: 
         let low = percent <= 15 && !status.charging
         battery_icon(x + STATUS_PADDING + bolt, percent, if low { config.accent } else { DIM })
     }
+
+    s.battery_start = x
 
     s.volume_end = x
     if !status.volume.is_empty() {
@@ -261,13 +285,13 @@ fn draw(width: u32, seconds: u32, status: Status, config: Config, home: str, mut
     Bar.commit()
 }
 
-fn click(x: u32, s: State, config: Config, mut status: Status) needs { Bar, std.sys.Process } {
+fn click(x: u32, s: State, config: Config, mut status: Status) needs { Bar } {
     let which = button_at(s, x)
     if which == 1 { Bar.spawn_self(std.bytes.of_str("launcher")) }
     if which == 2 { Bar.spawn(std.bytes.of_str(config.terminal)) }
     if which == 3 { Bar.spawn(std.bytes.of_str(config.files)) }
-    if which == 4 {
-        change_volume("set-mute", "toggle")
+    if which == 4 || which == 9 {
+        Bar.spawn_self(std.bytes.of_str("battery"))
         status.ready = false
     }
     if which == 5 { Bar.spawn_self(std.bytes.of_str("power")) }
@@ -294,9 +318,11 @@ fn scroll(x: u32, up: bool, s: State, mut status: Status) needs { std.sys.Proces
     status.ready = false
 }
 
-fn run_bar(config: Config) -> u8 needs { Bar, std.sys.Fs, std.sys.Process, std.sys.Env } {
+fn run_bar(start: Config) -> u8 needs { Bar, std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let config = start.clone()
     if Bar.open(0, 0, BAR_HEIGHT) != 0 { return 1 }
     let home = std.sys.Env.var("HOME") ?? ""
+    follow_theme(config, home)
     let known: Vec<Known> = []
     let s = State { first_end: 0, second_end: 0, third_end: 0 }
     let status = Status {}
@@ -316,6 +342,9 @@ fn run_bar(config: Config) -> u8 needs { Bar, std.sys.Fs, std.sys.Process, std.s
             menu_click(value, s)
         } else if event == EVENT_SCROLL {
             scroll(value, extra == 1, s, mut status)
+        } else if event == EVENT_THEME {
+            config = load_config()
+            follow_theme(config, home)
         } else if event == EVENT_CLOSED {
             // A change in the background apps only needs the drawing that follows.
             break
@@ -332,19 +361,24 @@ pub fn main() -> u8 {
             let args = std.os.args()
             let mode = if args.len() > 0 { args[0].clone() } else { "" }
             let config = load_config()
+            apply_theme(load_theme(config, std.sys.Env.var("HOME") ?? ""))
             if mode == "tray" && args.len() == 3 {
                 provide { std.Unsafe } {
                     provide { Os } {
                         if toggle_menu("tray") { 0 } else { run_tray_menu(args[1], args[2], config) }
                     }
                 }
-            } else if mode == "launcher" || mode == "power" || mode == "bluetooth" || mode == "wifi" {
+            } else if mode == "launcher" || mode == "power" || mode == "bluetooth" || mode == "wifi" || mode == "battery" || mode == "appearance" {
                 provide { std.Unsafe } {
                     provide { Os } {
                         if toggle_menu(mode) {
                             0
                         } else if mode == "launcher" {
                             run_start(config)
+                        } else if mode == "appearance" {
+                            run_appearance(config)
+                        } else if mode == "battery" {
+                            run_panel(config)
                         } else if mode == "bluetooth" || mode == "wifi" {
                             run_flyout(mode == "wifi", config)
                         } else {
@@ -353,7 +387,7 @@ pub fn main() -> u8 {
                     }
                 }
             } else if mode == "wallpaper" {
-                run_wallpaper()
+                run_wallpaper(config)
             } else if mode == "notify" {
                 run_notifications(config)
             } else if mode == "dock" {
@@ -396,4 +430,7 @@ test "each click lands on its button" {
     s.net_start = 520
     s.net_end = 560
     assert button_at(s, 540) == 8
+    s.battery_start = 660
+    s.battery_end = 720
+    assert button_at(s, 660) == 9
 }

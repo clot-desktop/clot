@@ -20,10 +20,12 @@
 | Piece | What it does |
 |---|---|
 | **Bar** | Launcher, terminal and file manager buttons; background apps, network, Bluetooth, volume, battery, clock and power |
+| **Battery panel** | Battery state and health, brightness and volume sliders, power mode |
+| **Appearance** | Theme, accent, wallpaper and task bar, applied at once; from the gear on the start menu |
 | **Start menu** | Pinned apps as a grid and every `.desktop` app as a list; search as you type, arrows and Enter; settings and power |
 | **Power menu** | Suspend, log out, restart, shut down; the last three ask twice |
 | **Notifications** | Cards under the top right corner; click to dismiss |
-| **Wallpaper** | The mark, large and faint |
+| **Wallpaper** | The mark, large and faint, or your own picture |
 | **Session** | `labwc` as the compositor, themed to match |
 
 No toolkit: Wayland (`wlr-layer-shell`), cairo and pango through a small C file, everything
@@ -32,12 +34,14 @@ else in Blood.
 The top bar shows the apps running in the background (their tray icons: left click to open,
 right click for the menu), the network, Bluetooth, volume, battery and clock. The network
 and Bluetooth icons open a panel under them: a switch, the networks or paired devices, and
-the password right there. Minimized windows stay on the task bar at the bottom.
+the password right there. The volume and battery icons open the sliders; the wheel over the
+volume icon still changes it. Minimized windows stay on the task bar at the bottom.
 
 ## Build
 
 You need [Blood](https://github.com/anomalyco/blood) 0.0.26, Clang, `wayland-client`,
-`pangocairo`, `xkbcommon`, `libsystemd`, `librsvg`, `lld`, EGL, OpenGL ES and `gbm` (Mesa), plus `konsole` and `dolphin` for the default buttons and `wpctl` for the volume.
+`pangocairo`, `xkbcommon`, `libsystemd`, `librsvg`, `lld`, EGL, OpenGL ES and `gbm` (Mesa), plus `konsole` and `dolphin` for the default buttons, `wpctl` for the volume and, for the
+power modes, `powerprofilesctl`.
 
 ```sh
 blood test
@@ -56,18 +60,23 @@ Inside a compositor that supports layer shell (KWin, labwc, Sway, Hyprland):
 ./clot launcher     # the start menu
 ./clot dock         # the task bar
 ./clot power        # the power menu
+./clot battery      # battery, brightness, volume and power mode
+./clot appearance   # theme, accent, wallpaper and task bar
 ./clot wallpaper    # the wallpaper
 ./clot notify       # notifications (only one daemon can run per session)
 ```
 
 ## Configure
 
-`~/.config/clot/config`, all keys optional. Restart Clot to apply.
+`~/.config/clot/config`, all keys optional. The appearance panel writes `theme`, `accent`,
+`wallpaper` and `dock` for you. Those four apply at once; restart Clot for the others.
 
 ```
+theme = sello      # or: gota, or a folder of yours
+accent = #dc1f3a   # instead of the theme's
+wallpaper = /home/you/Pictures/a.jpg   # instead of the theme's
 terminal = konsole
 files = dolphin
-accent = #dc1f3a
 dock = autohide    # or: always, off
 dock_delay = 600   # milliseconds before it hides
 dock_margin = 8    # pixels above the screen edge
@@ -75,9 +84,34 @@ dock_pinned = org.kde.konsole, org.kde.dolphin, firefox   # .desktop names; empt
 menu_pinned = firefox, org.kde.dolphin, Alacritty          # top of the start menu, up to 8
 ```
 
-The dock is the floating task bar at the bottom: click a window to bring it up, click the
-focused one to minimize it. It needs `wlr-foreign-toplevel-management` (labwc, Sway,
+The dock is the floating task bar of icons at the bottom: click one to bring its window up,
+click the focused one to minimize it. It needs `wlr-foreign-toplevel-management` (labwc, Sway,
 Hyprland and the experimental compositor; not KWin).
+
+## Make a theme
+
+A theme is a folder, `~/.config/clot/themes/<name>/`, with a text file called `theme` and
+any picture it uses. It shows up in the appearance panel; editing the config applies it
+again. This one has every key, set as in `sello`:
+
+```
+ground = #0a0a0a        # desktop
+surface = #17171a       # bar, windows, menus
+raised = #202024        # title bars
+line = #2a2a30          # borders and rules
+control = #2c2c32       # buttons and empty tracks
+selection = #2a2a30     # the chosen row
+text = #f2f2f2
+dim = #8a8a8a           # secondary text
+accent = #dc1f3a        # fills, marks, close button
+accent_text = #ff4258   # red words: lighter, to stay readable
+corners = 12            # 0 to 16; 0 also gives bare window buttons
+bar = floating          # or: edge
+# wallpaper = picture.jpg   # in this folder, or a full path; the mark if left out
+```
+
+Leave out what you do not want to change. The names `sello` and `gota` are built in; a
+folder with one of those names adjusts it.
 
 ## Install the session
 
@@ -115,6 +149,10 @@ dock.blood        task bar
 config.blood      config file
 start.blood       start menu
 launcher.blood    .desktop apps and the power menu
+flyout.blood      network and Bluetooth panels
+panel.blood       battery, sliders and power mode
+theme.blood       themes
+appearance.blood  appearance panel
 wallpaper.blood   wallpaper
 bar.c             Wayland, drawing and input
 notify.c          D-Bus notification service
@@ -130,7 +168,7 @@ and paste between its own apps and the task bar work.
 
 | | |
 |---|---|
-| Look | smoothed title bars with round corners; windows travel, grow and shrink as they move, open and minimize |
+| Look | title bars and corners from the theme; windows travel, grow and shrink as they move, open and minimize |
 | Move a window | drag its title bar, or <kbd>Alt</kbd> + left drag |
 | Resize it | drag an edge or corner, or <kbd>Alt</kbd> + right drag |
 | Minimize, maximize, close | the title bar buttons; dragging a maximized window restores it |

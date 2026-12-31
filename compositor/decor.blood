@@ -3,22 +3,10 @@ namespace wm
 
 const TITLE: u32 = 32
 const BUTTON_WIDTH: u32 = 28
-const BAR_COLOR: u32 = 0x202024
-const BAR_IDLE: u32 = 0x17171a
-/// Between a title bar and what is under it.
-const BAR_RULE: u32 = 0x2a2a30
-const BUTTON_COLOR: u32 = 0x2c2c32
-const BUTTON_IDLE: u32 = 0x25252a
 /// Under the pointer.
 const BUTTON_HOVER: u32 = 0x5a5a64
-const CLOSE_HOVER: u32 = 0xff4258
-const CORNER: u32 = 12
-/// Inside the frame's border.
-const INNER_CORNER: u32 = CORNER - BORDER
 /// Between the last button and the edge of the window.
 const BUTTONS_END: u32 = 4
-const TEXT: u32 = 0xf2f2f2
-const DIM_TEXT: u32 = 0x8a8a8a
 
 /// What is under a point of a title bar.
 const BAR: u32 = 1
@@ -160,29 +148,36 @@ fn disc(screen: Screen, x: u32, y: u32, r: u32, color: u32) needs { Sys, std.Uns
 
 /// The title bar sits on top of the window's own area: the name in the middle, three round
 /// buttons on the right.
-fn draw_title(sf: Surface, area: Area, focused: bool, hover: u32, screen: Screen) needs { Sys, std.Unsafe } {
+fn draw_title(sf: Surface, area: Area, focused: bool, hover: u32, skin: Skin, screen: Screen) needs { Sys, std.Unsafe } {
     let width = area.width
     let top = less(area.y, TITLE)
-    let color = if focused { TEXT } else { DIM_TEXT }
+    let color = if focused { skin.text } else { skin.dim }
     let buttons = less(area.x + width, BUTTON_WIDTH * 3 + BUTTONS_END)
     draw_text(screen, area.x + 12, top + (TITLE - LINE) / 2, buttons, sf.title, color)
 
     let middle = top + TITLE / 2
-    let round = if focused { BUTTON_COLOR } else { BUTTON_IDLE }
+    let round = if focused { skin.button } else { skin.bar }
     let hide = buttons + BUTTON_WIDTH / 2
     let grow = hide + BUTTON_WIDTH
     let close = grow + BUTTON_WIDTH
     let under_hide = if hover == HIDE { BUTTON_HOVER } else { round }
     let under_grow = if hover == MAXIMIZE { BUTTON_HOVER } else { round }
-    disc(screen, hide, middle, 10, under_hide)
-    disc(screen, grow, middle, 10, under_grow)
-    disc(screen, close, middle, 10, if hover == CLOSE { CLOSE_HOVER } else if focused { FOCUSED } else { BUTTON_IDLE })
+    // Square themes show bare symbols, and only a button under the pointer gets a ground.
+    let flat = skin.corners == 0
+    let closing = if hover == CLOSE { skin.accent_text } else if focused { skin.accent } else { round }
+    if !flat || hover == HIDE { disc(screen, hide, middle, 10, under_hide) }
+    if !flat || hover == MAXIMIZE { disc(screen, grow, middle, 10, under_grow) }
+    if !flat || hover == CLOSE { disc(screen, close, middle, 10, closing) }
     fill(screen, Area { x: less(hide, 4), y: middle + 2, width: 8, height: 2 }, color)
     fill(screen, Area { x: less(grow, 4), y: less(middle, 4), width: 8, height: 8 }, color)
-    fill(screen, Area { x: less(grow, 3), y: less(middle, 3), width: 6, height: 6 }, under_grow)
+    // Hollow: what is behind the square's middle shows again.
+    let inside = if !flat || hover == MAXIMIZE { under_grow } else if focused { skin.bar } else { skin.bar_idle }
+    fill(screen, Area { x: less(grow, 3), y: less(middle, 3), width: 6, height: 6 }, inside)
+    // White on a colored disc; in the accent when there is none.
+    let cross: u32 = if !flat && focused || hover == CLOSE { 0xf2f2f2 } else if flat { skin.accent } else { color }
     for i in 0u32..8 {
-        fill(screen, Area { x: less(close, 4) + i, y: less(middle, 4) + i, width: 2, height: 1 }, TEXT)
-        fill(screen, Area { x: close + 3 - i, y: less(middle, 4) + i, width: 2, height: 1 }, TEXT)
+        fill(screen, Area { x: less(close, 4) + i, y: less(middle, 4) + i, width: 2, height: 1 }, cross)
+        fill(screen, Area { x: close + 3 - i, y: less(middle, 4) + i, width: 2, height: 1 }, cross)
     }
 }
 

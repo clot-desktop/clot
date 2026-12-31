@@ -1,0 +1,123 @@
+/// Themes: the colors, corners and wallpaper everything is drawn with. `sello` and `gota`
+/// are built in; others are a folder in `~/.config/clot/themes` with a `theme` file of
+/// `key = value` lines. What a file does not say is taken from `sello`.
+namespace clot
+
+pub struct Theme {
+    ground: u32 = 0x0a0a0a
+    surface: u32 = 0x17171a
+    raised: u32 = 0x202024
+    line: u32 = 0x2a2a30
+    control: u32 = 0x2c2c32
+    selection: u32 = 0x2a2a30
+    text: u32 = 0xf2f2f2
+    dim: u32 = 0x8a8a8a
+    accent: u32 = 0xdc1f3a
+    accent_text: u32 = 0xff4258
+    /// Radius of windows and panels, 0 to 16.
+    corners: u32 = 12
+    /// Whether the top bar floats away from the edges.
+    floating: bool = true
+    /// A picture, or empty for the mark.
+    wallpaper: str = ""
+}
+
+fn built_in(name: str) -> Theme {
+    if name == "gota" {
+        Theme { surface: 0x121212, raised: 0x181818, line: 0x262626, control: 0x2a2a2a, selection: 0xdc1f3a, corners: 0, floating: false }
+    } else {
+        Theme {}
+    }
+}
+
+/// `theme` with what `text` says. Unknown keys and bad values keep what it had.
+fn parse_theme(text: str, mut theme: Theme) {
+    for line in text.lines() {
+        if line.starts_with("#") { continue }
+        let .Some(at) = find_equals(line) else { continue }
+        let key = line[0..at].trim()
+        let value = line[at + 1..line.len()].trim()
+        if value.is_empty() { continue }
+        if key == "wallpaper" { theme.wallpaper = value.clone() }
+        if key == "bar" && (value == "floating" || value == "edge") { theme.floating = value == "floating" }
+        if key == "corners" {
+            if parse_number(value, 16) is .Some(n) { theme.corners = n }
+        }
+        if parse_color(value) is .Some(color) {
+            if key == "ground" { theme.ground = color }
+            if key == "surface" { theme.surface = color }
+            if key == "raised" { theme.raised = color }
+            if key == "line" { theme.line = color }
+            if key == "control" { theme.control = color }
+            if key == "selection" { theme.selection = color }
+            if key == "text" { theme.text = color }
+            if key == "dim" { theme.dim = color }
+            if key == "accent" { theme.accent = color }
+            if key == "accent_text" { theme.accent_text = color }
+        }
+    }
+}
+
+/// `over` on `under`, `part` out of 100.
+fn blend_color(under: u32, over: u32, part: u32) -> u32 {
+    let out: u32 = 0
+    for shift in [65536u32, 256, 1] {
+        let a = under / shift % 256
+        let b = over / shift % 256
+        out += (a * (100 - part) + b * part) / 100 * shift
+    }
+    out
+}
+
+fn theme_folder(home: str, name: str) -> str {
+    "$home/.config/clot/themes/$name"
+}
+
+/// The chosen theme, with what the config says on top.
+fn load_theme(config: Config, home: str) -> Theme needs { std.sys.Fs } {
+    let theme = built_in(config.theme)
+    let folder = theme_folder(home, config.theme)
+    try {
+        parse_theme(std.sys.Fs.read_text("$folder/theme")?, mut theme)
+    } catch {
+        _ => {}
+    }
+    // A theme names its pictures from its own folder.
+    if !theme.wallpaper.is_empty() && !theme.wallpaper.starts_with("/") { theme.wallpaper = "$folder/${theme.wallpaper}" }
+    if !config.wallpaper.is_empty() { theme.wallpaper = config.wallpaper.clone() }
+    if config.accent != RED {
+        theme.accent = config.accent
+        theme.accent_text = blend_color(config.accent, 0xffffff, 25)
+    }
+    theme
+}
+
+fn apply_theme(theme: Theme) needs { Bar } {
+    let colors: [(u32, u32); 14] = [
+        (BACKGROUND, theme.ground), (SURFACE, theme.surface), (RAISED, theme.raised), (LINE, theme.line)
+        (CONTROL, theme.control), (CHOSEN, theme.selection), (FOREGROUND, theme.text), (DIM, theme.dim)
+        (RED, theme.accent), (RED_TEXT, theme.accent_text)
+        (FAINT_RING, blend_color(theme.ground, theme.text, 7)), (FAINT_CLOT, blend_color(theme.ground, theme.accent, 16))
+        (OFF, blend_color(theme.ground, theme.text, 28)), (FIELD, blend_color(theme.ground, theme.surface, 60))
+    ]
+    for (token, color) in colors { Bar.color(token, color) }
+    Bar.corners(theme.corners)
+    Bar.float(if theme.floating { 1u32 } else { 0u32 })
+}
+
+/// For the pieces that stay up: takes the theme now and hears of changes to the config.
+fn follow_theme(config: Config, home: str) -> Theme needs { Bar, std.sys.Fs } {
+    Bar.watch(std.bytes.of_str("$home/.config/clot/config"))
+    let theme = load_theme(config, home)
+    apply_theme(theme)
+    theme
+}
+
+test "a theme file changes what it names and nothing else" {
+    let theme = built_in("sello")
+    parse_theme("# mine\nsurface = #101010\ncorners = 4\nbar=edge\ntext = nope\ncorners = 99\n", mut theme)
+    assert theme.surface == 0x101010 && theme.corners == 4 && !theme.floating
+    assert theme.text == 0xf2f2f2 && theme.accent == 0xdc1f3a
+    assert built_in("gota").corners == 0 && built_in("anything").corners == 12
+    assert blend_color(0x000000, 0xffffff, 50) == 0x7f7f7f
+}

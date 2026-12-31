@@ -1,11 +1,10 @@
 /// The task bar: floats at the bottom with the open windows, and can hide itself.
 namespace clot
 
-const ITEM_WIDTH: u32 = 140
-/// A pinned app that is not running shows only its icon.
-const PIN_WIDTH: u32 = 40
-const ICON: u32 = 20
-const DOCK_HEIGHT: u32 = 36
+/// Each app gets this much, whether it is running or not.
+const PIN_WIDTH: u32 = 44
+const ICON: u32 = 26
+const DOCK_HEIGHT: u32 = 42
 const DOCK_PADDING: u32 = 6
 /// What is left on the screen edge while hidden, to bring it back with the pointer.
 const HANDLE: u32 = 3
@@ -142,39 +141,33 @@ fn dock_items(config: Config, home: str, mut known: Vec<Known>) -> Vec<Item> nee
     items
 }
 
-fn item_width(item: Item) -> u32 {
-    if item.window == 0 { PIN_WIDTH } else { ITEM_WIDTH }
-}
-
 /// The surface includes the gap below the panel, so the pointer at the very edge of the
 /// screen is still on it and it does not hide and show in a loop.
 fn dock_size(items: Vec<Item>, open: bool, margin: u32) -> (u32, u32) {
     if items.is_empty() { return (0, 0) }
     let width = DOCK_PADDING * 2
-    for item in items { width += item_width(item) }
+    width += items.len().to_u32() * PIN_WIDTH
     let height = if open { DOCK_HEIGHT + margin } else { HANDLE }
     (width, height)
 }
 
 /// Which item is at `x`, `.None` on the padding.
 fn item_at(items: Vec<Item>, x: u32) -> Option<u64> {
-    let start = DOCK_PADDING
-    for i in 0..items.len() {
-        let end = start + item_width(items[i])
-        if x >= start && x < end { return .Some(i) }
-        start = end
-    }
-    .None
+    if x < DOCK_PADDING { return .None }
+    let i = ((x - DOCK_PADDING) / PIN_WIDTH).to_u64()
+    if i < items.len() { .Some(i) } else { .None }
 }
 
 fn layout_dock(open: bool, config: Config, home: str, mut known: Vec<Known>) needs { Bar, std.sys.Fs } {
-    let items = dock_items(config, home, mut known)
+    // Turned off it stays around, with nothing to show, to come back when asked.
+    let items: Vec<Item> = if config.dock == "off" { [] } else { dock_items(config, home, mut known) }
     let (width, height) = dock_size(items, open || config.dock == "always", config.dock_margin)
     Bar.reserve(if config.dock == "always" { height } else { 0 })
     Bar.resize(width, height)
 }
 
-fn draw_dock(width: u32, height: u32, config: Config, home: str, mut known: Vec<Known>) needs { Bar, std.sys.Fs } {
+/// `hovered` is one more than the item under the pointer, or 0.
+fn draw_dock(width: u32, height: u32, config: Config, home: str, mut known: Vec<Known>, hovered: u64) needs { Bar, std.sys.Fs } {
     // Only the handle fits: a short line in the accent color.
     if height <= HANDLE {
         Bar.round(width / 2 - 24, 0, 48, HANDLE, 1, config.accent)
@@ -182,29 +175,27 @@ fn draw_dock(width: u32, height: u32, config: Config, home: str, mut known: Vec<
         return
     }
     card(0, 0, width, DOCK_HEIGHT)
-    let x = DOCK_PADDING
-    for item in dock_items(config, home, mut known) {
+    let items = dock_items(config, home, mut known)
+    for i in 0..items.len() {
+        let item = items[i]
+        let x = DOCK_PADDING + i.to_u32() * PIN_WIDTH
+        if hovered == i + 1 { Bar.round(x + 2, 3, PIN_WIDTH - 4, DOCK_HEIGHT - 6, 8, CONTROL) }
         let icon = known[item.app].icon
-        let left = if item.window == 0 { x + (PIN_WIDTH - ICON) / 2 } else { x + 8 }
+        let left = x + (PIN_WIDTH - ICON) / 2
         if icon != 0 {
-            Bar.icon_draw(icon, left, (DOCK_HEIGHT - ICON) / 2, ICON)
+            Bar.icon_draw(icon, left, 6, ICON)
         } else {
-            mark(left, (DOCK_HEIGHT - MARK) / 2)
+            mark(left + (ICON - MARK) / 2, 6 + (ICON - MARK) / 2)
         }
         if item.window != 0 {
-            let window = item.window - 1
-            let flags = Bar.window_flags(window)
+            let flags = Bar.window_flags(item.window - 1)
             let focused = flags % 2 == 1
             let minimized = flags / 2 % 2 == 1
-            let color = if focused { FOREGROUND } else if minimized { OFF } else { DIM }
-            // Sixteen bytes of the name is what fits beside the icon.
-            let name: Vec<u8> = []
-            for _ in 0..16 { name.push(0) }
-            let len = Bar.window_name(window, mut name).to_u64()
-            let _ = Bar.text(x + 8 + ICON + 8, BAR_TEXT, name[0..len], color)
-            if focused { Bar.round(x + 8, DOCK_HEIGHT - 5, ITEM_WIDTH - 16, 2, 1, config.accent) }
+            // A line under the focused one, a dot under the others that run.
+            let wide: u32 = if focused { 14 } else { 4 }
+            let color = if focused { config.accent } else if minimized { OFF } else { DIM }
+            Bar.round(x + (PIN_WIDTH - wide) / 2, DOCK_HEIGHT - 7, wide, 3, 1, color)
         }
-        x += item_width(item)
     }
     Bar.commit()
 }
@@ -220,12 +211,14 @@ fn click_dock(x: u32, config: Config, home: str, mut known: Vec<Known>) needs { 
     }
 }
 
-fn run_dock(config: Config) -> u8 needs { Bar, std.sys.Fs, std.sys.Env } {
-    if config.dock == "off" { return 0 }
+fn run_dock(start: Config) -> u8 needs { Bar, std.sys.Fs, std.sys.Env } {
+    let config = start.clone()
     if Bar.open(4, 0, 0) != 0 { return 1 }
     let home = std.sys.Env.var("HOME") ?? ""
+    follow_theme(config, home)
     let known: Vec<Known> = []
     let open = false
+    let hovered: u64 = 0
     let value: u32 = 0
     let extra: u32 = 0
     // Pinned apps are there before any window is.
@@ -233,10 +226,23 @@ fn run_dock(config: Config) -> u8 needs { Bar, std.sys.Fs, std.sys.Env } {
     loop {
         let event = Bar.next(mut value, mut extra)
         if event == EVENT_DRAW {
-            draw_dock(value, extra, config, home, mut known)
+            draw_dock(value, extra, config, home, mut known, hovered)
+        } else if event == EVENT_THEME {
+            config = load_config()
+            follow_theme(config, home)
+            layout_dock(open, config, home, mut known)
+            Bar.redraw()
         } else if event == EVENT_WINDOWS {
             layout_dock(open, config, home, mut known)
         } else if event == EVENT_HOVER {
+            let under: u64 = 0
+            if value == 1 {
+                if item_at(dock_items(config, home, mut known), extra) is .Some(i) { under = i + 1 }
+            }
+            if under != hovered {
+                hovered = under
+                Bar.redraw()
+            }
             if value == 1 {
                 Bar.wake_at(0)
                 open = true
@@ -268,7 +274,7 @@ test "pinned apps come first and take their window" {
 
 test "the dock grows with what it holds and hides to a handle" {
     let items: Vec<Item> = [Item { window: 0, app: 0 }, Item { window: 1, app: 1 }]
-    let width = PIN_WIDTH + ITEM_WIDTH + DOCK_PADDING * 2
+    let width = PIN_WIDTH * 2 + DOCK_PADDING * 2
     assert dock_size([], true, 8) == (0, 0)
     assert dock_size(items, true, 8) == (width, DOCK_HEIGHT + 8)
     assert dock_size(items, false, 8) == (width, HANDLE)

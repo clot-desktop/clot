@@ -230,14 +230,14 @@ fn animate_preview(mut preview: Preview, clients: Vec<Client>, seat: Seat, now: 
     true
 }
 
-/// A tinted rectangle with a red line around it.
-fn paint_preview(area: Area, screen: Screen) needs { Sys, std.Unsafe } {
+/// A tinted rectangle with a line of the accent around it.
+fn paint_preview(area: Area, skin: Skin, screen: Screen) needs { Sys, std.Unsafe } {
     let tint = Screen { pixels: screen.pixels, width: screen.width, height: screen.height, clip: screen.clip, alpha: TINT }
-    fill(tint, area, FOCUSED)
-    fill(screen, Area { x: area.x, y: area.y, width: area.width, height: 2 }, FOCUSED)
-    fill(screen, Area { x: area.x, y: area.y + less(area.height, 2), width: area.width, height: 2 }, FOCUSED)
-    fill(screen, Area { x: area.x, y: area.y, width: 2, height: area.height }, FOCUSED)
-    fill(screen, Area { x: area.x + less(area.width, 2), y: area.y, width: 2, height: area.height }, FOCUSED)
+    fill(tint, area, skin.accent)
+    fill(screen, Area { x: area.x, y: area.y, width: area.width, height: 2 }, skin.accent)
+    fill(screen, Area { x: area.x, y: area.y + less(area.height, 2), width: area.width, height: 2 }, skin.accent)
+    fill(screen, Area { x: area.x, y: area.y, width: 2, height: area.height }, skin.accent)
+    fill(screen, Area { x: area.x + less(area.width, 2), y: area.y, width: 2, height: area.height }, skin.accent)
 }
 
 /// Two windows of one app on a 1000 by 600 screen with a bar of 30 on top, placed and

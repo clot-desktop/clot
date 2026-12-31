@@ -14,6 +14,8 @@
 #include <linux/input-event-codes.h>
 #include <pango/pangocairo.h>
 #include <librsvg/rsvg.h>
+#include <gdk-pixbuf/gdk-pixbuf.h>
+#include <sys/stat.h>
 #include <xkbcommon/xkbcommon.h>
 #include <wayland-client.h>
 /* The XML names an argument "namespace", which is fine in C. */
@@ -23,7 +25,7 @@
 #include "tray.h"
 
 enum { EVENT_CLOSED, EVENT_DRAW, EVENT_CLICK, EVENT_KEY, EVENT_SCROLL, EVENT_NOTE, EVENT_NOTE_GONE, EVENT_TICK,
-    EVENT_WINDOWS, EVENT_HOVER, EVENT_TRAY, EVENT_MENU };
+    EVENT_WINDOWS, EVENT_HOVER, EVENT_TRAY, EVENT_MENU, EVENT_DRAG, EVENT_THEME };
 #define ROW 30
 #define MAX_WINDOWS 32
 
@@ -63,6 +65,7 @@ static struct {
     struct window windows[MAX_WINDOWS];
     unsigned window_count;
     int windows_changed, hover, hover_changed, moved;
+    int held; /* the left button is down */
     uint64_t wake_at; /* monotonic ms, 0 for never */
     int clicked, menu_clicked;
     uint32_t click_x;
@@ -75,7 +78,14 @@ static struct {
     int fd;
 } bar = { .scale = 1 };
 
+/* The theme's colors. Blood names them by number, from 0x01000000 up. */
+static uint32_t palette[16];
+static double roundness = 1; /* of the corners, 1 being the default theme */
+void bar_color(uint32_t token, uint32_t rgb) { palette[token & 15] = rgb; }
+void bar_corners(uint32_t radius) { roundness = radius / 12.0; }
+
 static void set_color(uint32_t rgb) {
+    if (rgb >> 24) rgb = palette[rgb & 15];
     cairo_set_source_rgb(bar.cr, (rgb >> 16 & 255) / 255.0, (rgb >> 8 & 255) / 255.0, (rgb & 255) / 255.0);
 }
 
@@ -89,7 +99,8 @@ void bar_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t rgb) {
 /* A rectangle with rounded corners; what is around them stays transparent. */
 void bar_round(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t radius, uint32_t rgb) {
     if (!bar.cr) return;
-    double r = radius, quarter = 1.5707963267948966;
+    double r = radius * roundness, quarter = 1.5707963267948966;
+    if (r > h / 2.0) r = h / 2.0;
     set_color(rgb);
     cairo_new_sub_path(bar.cr);
     cairo_arc(bar.cr, x + w - r, y + r, r, -quarter, 0);
@@ -124,8 +135,15 @@ void bar_seal(uint32_t x, uint32_t y, uint32_t size, uint32_t ring, uint32_t clo
 
 /* Draws vertically centered text (if paint) and returns its width. */
 static uint32_t layout_text(uint32_t x, uint32_t y, const uint8_t *s, size_t n, uint32_t rgb, int paint, const char *face) {
-    if (!bar.cr) return 0;
-    PangoLayout *layout = pango_cairo_create_layout(bar.cr);
+    /* Between frames there is nothing to paint on, but words can still be measured. */
+    static cairo_t *ruler;
+    if (!bar.cr && paint) return 0;
+    if (!bar.cr && !ruler) {
+        cairo_surface_t *dot = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 1, 1);
+        ruler = cairo_create(dot);
+        cairo_surface_destroy(dot);
+    }
+    PangoLayout *layout = pango_cairo_create_layout(bar.cr ? bar.cr : ruler);
     PangoFontDescription *font = pango_font_description_from_string(face);
     pango_layout_set_font_description(layout, font);
     pango_layout_set_text(layout, (const char *)s, (int)n);
@@ -148,6 +166,64 @@ uint32_t bar_small_width(const uint8_t *s, size_t n) { return layout_text(0, 0, 
 
 /* Asks bar_next for an EVENT_DRAW: for what changes without a click or a key. */
 void bar_redraw(void) { bar.dirty = 1; }
+
+/* A picture over the whole surface, cut at the sides it does not fit. 0 if it cannot be read. */
+uint32_t bar_picture(const uint8_t *s, size_t n) {
+    char path[1024];
+    int width, height;
+    if (!bar.cr || n >= sizeof path) return 0;
+    memcpy(path, s, n);
+    path[n] = 0;
+    if (!gdk_pixbuf_get_file_info(path, &width, &height) || width <= 0 || height <= 0) return 0;
+    double wide = (double)bar.width * bar.scale / width, tall = (double)bar.height * bar.scale / height;
+    double by = wide > tall ? wide : tall;
+    GdkPixbuf *read = gdk_pixbuf_new_from_file_at_scale(path, (int)(width * by + 0.999), (int)(height * by + 0.999), FALSE, NULL);
+    if (!read) return 0;
+    int w = gdk_pixbuf_get_width(read), h = gdk_pixbuf_get_height(read);
+    int channels = gdk_pixbuf_get_n_channels(read), stride = gdk_pixbuf_get_rowstride(read);
+    const guchar *from = gdk_pixbuf_read_pixels(read);
+    cairo_surface_t *image = cairo_image_surface_create(CAIRO_FORMAT_RGB24, w, h);
+    unsigned char *to = cairo_image_surface_get_data(image);
+    int across = cairo_image_surface_get_stride(image);
+    for (int y = 0; y < h && to; y++) {
+        uint32_t *row = (uint32_t *)(to + (size_t)y * across);
+        for (int x = 0; x < w; x++) {
+            const guchar *p = from + (size_t)y * stride + x * channels;
+            row[x] = (uint32_t)p[0] << 16 | (uint32_t)p[1] << 8 | p[2];
+        }
+    }
+    cairo_surface_mark_dirty(image);
+    cairo_save(bar.cr);
+    cairo_identity_matrix(bar.cr);
+    cairo_set_source_surface(bar.cr, image, ((double)bar.width * bar.scale - w) / 2, ((double)bar.height * bar.scale - h) / 2);
+    cairo_paint(bar.cr);
+    cairo_restore(bar.cr);
+    cairo_surface_destroy(image);
+    g_object_unref(read);
+    return 1;
+}
+
+/* --- the config file, watched so that changes show at once --- */
+static char watched[1024];
+static struct timespec watched_time;
+static off_t watched_size;
+
+static int watched_changed(void) {
+    struct stat now;
+    if (!watched[0]) return 0;
+    if (stat(watched, &now)) memset(&now, 0, sizeof now);
+    if (now.st_mtim.tv_sec == watched_time.tv_sec && now.st_mtim.tv_nsec == watched_time.tv_nsec && now.st_size == watched_size) return 0;
+    watched_time = now.st_mtim;
+    watched_size = now.st_size;
+    return 1;
+}
+
+void bar_watch(const uint8_t *s, size_t n) {
+    if (n >= sizeof watched) return;
+    memcpy(watched, s, n);
+    watched[n] = 0;
+    watched_changed();
+}
 
 /* Runs a command without leaving zombies. */
 void bar_spawn(const uint8_t *s, size_t n) {
@@ -253,6 +329,7 @@ static void pointer_enter(void *d, struct wl_pointer *p, uint32_t serial, struct
 static void pointer_leave(void *d, struct wl_pointer *p, uint32_t serial, struct wl_surface *s) { bar.hover = 0; bar.hover_changed = 1; }
 static void pointer_motion(void *d, struct wl_pointer *p, uint32_t time, wl_fixed_t x, wl_fixed_t y) { bar.pointer_x = wl_fixed_to_double(x); bar.pointer_y = wl_fixed_to_double(y); bar.moved = 1; }
 static void pointer_button(void *d, struct wl_pointer *p, uint32_t serial, uint32_t time, uint32_t button, uint32_t state) {
+    if (button == BTN_LEFT) bar.held = state == WL_POINTER_BUTTON_STATE_PRESSED;
     if (button == BTN_LEFT && state == WL_POINTER_BUTTON_STATE_PRESSED && bar.pointer_x >= 0) {
         bar.click_x = (uint32_t)bar.pointer_x;
         bar.click_y = bar.pointer_y > 0 ? (uint32_t)bar.pointer_y : 0;
@@ -552,6 +629,14 @@ static void destroy_surface(void) {
     bar.configured = 0;
 }
 
+/* The top bar only: away from the edges, or against them. */
+void bar_float(uint32_t on) {
+    if (bar.mode != 0 || !bar.layer) return;
+    int gap = on ? 8 : 0;
+    zwlr_layer_surface_v1_set_margin(bar.layer, gap, gap, 0, gap);
+    wl_surface_commit(bar.surface);
+}
+
 /* Dock only: how much of the screen it keeps for itself; set before bar_resize. */
 void bar_reserve(uint32_t pixels) {
     bar.reserve = pixels;
@@ -613,6 +698,11 @@ int32_t bar_open(uint32_t mode, uint32_t width, uint32_t height) {
  * to draw (the wallpaper gets the height), (x, y) on a click, (keysym, unicode) on a key. */
 uint32_t bar_next(uint32_t *value, uint32_t *extra) {
     while (bar.running) {
+        /* The pieces that stay up take a changed theme at once. */
+        if ((bar.mode == 0 || (bar.mode >= 2 && bar.mode <= 4)) && watched_changed()) {
+            bar.dirty = 1;
+            return EVENT_THEME;
+        }
         if (bar.clicked) {
             bar.clicked = 0;
             bar.dirty = 1;
@@ -641,7 +731,9 @@ uint32_t bar_next(uint32_t *value, uint32_t *extra) {
             return EVENT_KEY;
         }
         if (bar.scroll >= 10 || bar.scroll <= -10) {
-            *value = bar.pointer_x > 0 ? (uint32_t)bar.pointer_x : 0;
+            /* Panels care about the row, the bar about the column. */
+            double at = bar.mode == 5 ? bar.pointer_y : bar.pointer_x;
+            *value = at > 0 ? (uint32_t)at : 0;
             *extra = bar.scroll < 0; /* 1 is up */
             bar.scroll = 0;
             bar.dirty = 1;
@@ -653,17 +745,19 @@ uint32_t bar_next(uint32_t *value, uint32_t *extra) {
             bar.dirty = 1;
             return EVENT_WINDOWS;
         }
-        /* Menus follow the pointer: (x, y) of where it is now. */
-        if ((bar.mode == 6 || bar.mode == 1) && bar.moved) {
+        /* Menus follow the pointer: (x, y) of where it is now, and whether it drags. */
+        if ((bar.mode == 6 || bar.mode == 5) && bar.moved) {
             bar.moved = 0;
             *value = bar.pointer_x > 0 ? (uint32_t)bar.pointer_x : 0;
             *extra = bar.pointer_y > 0 ? (uint32_t)bar.pointer_y : 0;
-            return EVENT_HOVER;
+            return bar.held ? EVENT_DRAG : EVENT_HOVER;
         }
         if (bar.mode == 4) {
-            if (bar.hover_changed) {
-                bar.hover_changed = 0;
+            /* The dock: whether the pointer is on it, and where along it. */
+            if (bar.hover_changed || bar.moved) {
+                bar.hover_changed = bar.moved = 0;
                 *value = bar.hover;
+                *extra = bar.pointer_x > 0 ? (uint32_t)bar.pointer_x : 0;
                 return EVENT_HOVER;
             }
             if (bar.wake_at && bar_now_ms() >= bar.wake_at) {
@@ -722,6 +816,7 @@ uint32_t bar_next(uint32_t *value, uint32_t *extra) {
             uint64_t ms = bar_now_ms();
             timeout = bar.wake_at > ms ? (int)(bar.wake_at - ms) : 0;
         }
+        if (watched[0] && (timeout < 0 || timeout > 1000)) timeout = 1000;
         if (poll(pfd, 3, timeout) > 0 && (pfd[0].revents & POLLIN)) wl_display_read_events(bar.display);
         else wl_display_cancel_read(bar.display);
         if (notify_process() < 0) break;

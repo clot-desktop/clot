@@ -19,8 +19,6 @@ const BODY_TOP: u32 = 62
 const FOOTER_TOP: u32 = 428
 const BUTTON: u32 = 32
 
-const FIELD: u32 = 0x121215
-
 const KEY_LEFT: u32 = 0xff51
 const KEY_RIGHT: u32 = 0xff53
 
@@ -222,25 +220,17 @@ fn draw_footer(user: str, footer: u32, accent: u32) needs { Bar } {
     Bar.round(MARGIN, top + 2, 28, 28, 14, accent)
     let letter = user[0..user.floor_char_boundary(1)].clone()
     let wide = Bar.text_width(std.bytes.of_str(letter))
-    let _ = Bar.text(MARGIN + (28 - wide) / 2, top + 1, std.bytes.of_str(letter), FOREGROUND)
+    let _ = Bar.text(MARGIN + (28 - wide) / 2, top + 1, std.bytes.of_str(letter), ON_ACCENT)
     let _ = Bar.text(MARGIN + 38, top + 1, std.bytes.of_str(shortened(user, 24)), FOREGROUND)
     for kind in [SETTINGS, POWER_OFF] {
         let left = button_left(kind)
-        Bar.round(left, top, BUTTON, BUTTON, 8, if footer == kind { 0x3a3a42 } else { CONTROL })
+        Bar.round(left, top, BUTTON, BUTTON, 8, if footer == kind { OFF } else { CONTROL })
         if kind == SETTINGS {
             icon_at(left + (BUTTON - icon_width(GEAR)) / 2, top + 9, GEAR, FOREGROUND)
         } else {
             icon_at(left + (BUTTON - icon_width(POWER)) / 2, top + 7, POWER, accent)
         }
     }
-}
-
-/// There is no settings app yet: this opens the config file, with what it can say written in
-/// it the first time.
-fn open_settings(term: str) needs { Bar } {
-    let keys = "# terminal = konsole\\n# files = dolphin\\n# accent = #dc1f3a\\n# dock = autohide\\n# dock_pinned = org.kde.konsole, org.kde.dolphin, firefox\\n# menu_pinned = firefox, org.kde.dolphin\\n"
-    let edit = "f=$$HOME/.config/clot/config; mkdir -p $$HOME/.config/clot; [ -e $$f ] || printf \"$keys\" > $$f; $${EDITOR:-nano} $$f"
-    Bar.spawn(std.bytes.of_str("$term -e sh -c '$edit'"))
 }
 
 fn open_app(app: App) needs { Bar } {
@@ -283,7 +273,7 @@ fn run_start(config: Config) -> u8 needs { Bar, std.sys.Fs, std.sys.Env } {
             draw_list(apps, found, layout, picked, mut loaded, home)
             draw_footer(user, picked.footer, config.accent)
             Bar.commit()
-        } else if event == EVENT_HOVER {
+        } else if event == EVENT_HOVER || event == EVENT_DRAG {
             let spot = start_spot(layout, picked.top, found.len(), value, extra)
             let selected = picked.selected
             if spot.kind == TILE { selected = spot.index }
@@ -299,7 +289,7 @@ fn run_start(config: Config) -> u8 needs { Bar, std.sys.Fs, std.sys.Env } {
             if spot.kind == TILE { open_app(apps[pins[spot.index]]) }
             if spot.kind == LISTED { open_app(apps[found[spot.index]]) }
             if spot.kind == SETTINGS {
-                open_settings(config.terminal)
+                Bar.spawn_self(std.bytes.of_str("appearance"))
                 Bar.close()
             }
             if spot.kind == POWER_OFF {
