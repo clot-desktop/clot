@@ -1,0 +1,104 @@
+/// The speakers and microphones there are to choose from. `pactl` lists them; a machine
+/// without it just has no lists.
+namespace clot
+
+/// What `pactl` calls a device and what we call it on the panel.
+struct Device {
+    name: str
+    label: str
+}
+
+/// What has been read of one device so far.
+struct Listing {
+    name: str = ""
+    description: str = ""
+    card: str = ""
+    built_in: bool = false
+    ports: u32 = 0
+    unplugged: u32 = 0
+}
+
+/// Adds the device unless it is only a copy of what an output plays, or a socket with
+/// nothing plugged in that is not the one in use.
+fn keep_device(mut found: Vec<Device>, seen: Listing, current: str) {
+    if seen.name.is_empty() || seen.name.ends_with(".monitor") { return }
+    if seen.name != current && seen.ports > 0 && seen.unplugged == seen.ports { return }
+    let label = seen.description.replace(" (Stereo)", "")
+    // The card that comes with the machine goes without saying.
+    let card = "${seen.card} "
+    if seen.built_in && !seen.card.is_empty() && label.starts_with(card) {
+        label = label[card.len()..label.len()].clone()
+    }
+    found.push(Device { name: seen.name.clone(), label: label })
+}
+
+/// The value between the quotes of a `key = "value"` line.
+fn quoted(line: str) -> str {
+    let parts = line.split("\"")
+    if parts.len() < 2 { "" } else { parts[1].clone() }
+}
+
+/// What `LC_ALL=C pactl list sinks` or `sources` says, `current` being the one in use.
+fn parse_devices(listed: str, current: str) -> Vec<Device> {
+    let found: Vec<Device> = []
+    let seen = Listing {}
+    for line in listed.lines() {
+        if line.starts_with("Sink #") || line.starts_with("Source #") {
+            keep_device(mut found, seen, current)
+            seen = Listing {}
+            continue
+        }
+        let text = line.trim()
+        if text.starts_with("Name: ") {
+            seen.name = text[6..text.len()].clone()
+        } else if text.starts_with("Description: ") {
+            seen.description = text[13..text.len()].clone()
+        } else if text.starts_with("device.description = ") {
+            seen.card = quoted(text.clone())
+        } else if text.starts_with("device.bus = ") {
+            seen.built_in = quoted(text.clone()) == "pci"
+        } else if text.contains("(type: ") {
+            seen.ports += 1
+            if text.ends_with("not available)") { seen.unplugged += 1 }
+        }
+    }
+    keep_device(mut found, seen, current)
+    found
+}
+
+/// Sinks are outputs and sources inputs.
+fn default_device(kind: str) -> str needs { std.sys.Process } {
+    output("pactl\nget-default-$kind").trim().clone()
+}
+
+fn list_devices(kind: str, current: str) -> Vec<Device> needs { std.sys.Process } {
+    parse_devices(output("env\nLC_ALL=C\npactl\nlist\n${kind}s"), current)
+}
+
+/// What plays or records from now on. Apps that did not pick a device follow.
+fn use_device(kind: str, name: str) needs { std.sys.Process } {
+    let _ = output("pactl\nset-default-$kind\n$name")
+}
+
+/// `text` cut to fit in `width` pixels of the small font.
+fn fitted(text: str, width: u32) -> str needs { Bar } {
+    let shown = text.clone()
+    let keep = text.len()
+    while keep > 1 && Bar.small_width(std.bytes.of_str(shown)) > width {
+        keep = text.floor_char_boundary(keep - 1)
+        let cut = text[0..keep].clone()
+        shown = "$cut…"
+    }
+    shown
+}
+
+test "lists what can be chosen, with short names" {
+    let listed = "Sink #1\n\tName: hdmi\n\tDescription: Big Chipset HDMI 1 Output (Stereo)\n\t\tdevice.description = \"Big Chipset\"\n\t\tdevice.bus = \"pci\"\n\tPorts:\n\t\t[Out] HDMI1: HDMI 1 (type: HDMI, priority: 500, not available)\n\tActive Port: [Out] HDMI1\nSink #2\n\tName: speaker\n\tDescription: Big Chipset Speaker\n\t\tdevice.description = \"Big Chipset\"\n\t\tdevice.bus = \"pci\"\n\tPorts:\n\t\t[Out] Speaker: Speaker (type: Speaker, priority: 100, availability unknown)\nSink #3\n\tName: buds\n\tDescription: TWS\n\tPorts:\n\t\theadset-output: Headset (type: Headset, priority: 0, available)\nSource #4\n\tName: speaker.monitor\n\tDescription: Monitor of Big Chipset Speaker\n"
+    let found = parse_devices(listed.clone(), "buds")
+    assert found.len() == 2
+    assert found[0].name == "speaker" && found[0].label == "Speaker"
+    assert found[1].label == "TWS"
+    // The one in use shows even with nothing plugged in.
+    let used = parse_devices(listed, "hdmi")
+    assert used.len() == 3 && used[0].label == "HDMI 1 Output"
+}

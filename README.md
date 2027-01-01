@@ -20,7 +20,7 @@
 | Piece | What it does |
 |---|---|
 | **Bar** | Launcher, terminal and file manager buttons; background apps, network, Bluetooth, volume, battery, clock and power |
-| **Battery panel** | Battery state and health, brightness and volume sliders, power mode |
+| **Battery panel** | Battery state and health, brightness and volume sliders, audio output and input, power mode |
 | **Appearance** | Theme, accent, wallpaper and task bar, applied at once; from the gear on the start menu |
 | **Start menu** | Pinned apps as a grid and every `.desktop` app as a list; search as you type, arrows and Enter; settings and power |
 | **Power menu** | Suspend, log out, restart, shut down; the last three ask twice |
@@ -40,8 +40,9 @@ volume icon still changes it. Minimized windows stay on the task bar at the bott
 ## Build
 
 You need [Blood](https://github.com/anomalyco/blood) 0.0.26, Clang, `wayland-client`,
-`pangocairo`, `xkbcommon`, `libsystemd`, `librsvg`, `lld`, EGL, OpenGL ES and `gbm` (Mesa), plus `konsole` and `dolphin` for the default buttons, `wpctl` for the volume and, for the
-power modes, `powerprofilesctl`.
+`pangocairo`, `xkbcommon`, `libsystemd`, `librsvg`, `lld`, EGL, OpenGL ES and `gbm` (Mesa), plus
+`konsole` and `dolphin` for the default buttons, `wpctl` for the volume, `pactl` to pick the
+speakers and microphone and, for the power modes, `powerprofilesctl`.
 
 ```sh
 blood test
@@ -60,7 +61,7 @@ Inside a compositor that supports layer shell (KWin, labwc, Sway, Hyprland):
 ./clot launcher     # the start menu
 ./clot dock         # the task bar
 ./clot power        # the power menu
-./clot battery      # battery, brightness, volume and power mode
+./clot battery      # battery, brightness, sound devices and power mode
 ./clot appearance   # theme, accent, wallpaper and task bar
 ./clot wallpaper    # the wallpaper
 ./clot notify       # notifications (only one daemon can run per session)
@@ -144,6 +145,7 @@ The session uses a Spanish keyboard layout. Change it in `session/environment`.
 ```
 main.blood        bar, the mark and the entry point
 status.blood      network, volume and battery
+sound.blood       audio outputs and inputs
 notify.blood      notifications
 dock.blood        task bar
 config.blood      config file

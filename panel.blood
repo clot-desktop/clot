@@ -1,5 +1,5 @@
-/// The panel under the battery and the volume: charge, brightness, sound and power mode.
-/// Only what the machine has is shown.
+/// The panel under the battery and the volume: charge, brightness, sound, what plays and
+/// records it, and power mode. Only what the machine has is shown.
 namespace clot
 
 const PANEL_WIDTH: u32 = 320
@@ -7,6 +7,8 @@ const PANEL_TITLE: u32 = 46
 const CHARGE_LINE: u32 = 28
 const SLIDER_ROW: u32 = 38
 const MODE_ROWS: u32 = 66
+const LIST_TITLE: u32 = 24
+const DEVICE_ROW: u32 = 30
 const TRACK_LEFT: u32 = 46
 const TRACK_RIGHT: u32 = PANEL_WIDTH - 66
 const PANEL_POLL_MS: u64 = 3000
@@ -17,6 +19,8 @@ const ON_BRIGHTNESS: u32 = 1
 const ON_VOLUME: u32 = 2
 const ON_MUTE: u32 = 3
 const ON_MODE: u32 = 4
+const ON_OUTPUT: u32 = 5
+const ON_INPUT: u32 = 6
 
 /// What the machine says now. Percentages; -1 is something it does not have.
 struct Power {
@@ -29,16 +33,20 @@ struct Power {
     screen: str = ""
     volume: i32 = -1
     muted: bool = false
+    outputs: Vec<Device> = []
+    output: str = ""
+    inputs: Vec<Device> = []
+    input: str = ""
     modes: Vec<str> = []
     mode: str = ""
 }
 
 /// Where each part starts; 0 when it is not there.
 @derive(Copy)
-struct Parts { charge: u32 = 0, brightness: u32 = 0, volume: u32 = 0, modes: u32 = 0, mode_count: u32 = 0, height: u32 = 0 }
+struct Parts { charge: u32 = 0, brightness: u32 = 0, volume: u32 = 0, outputs: u32 = 0, output_count: u32 = 0, inputs: u32 = 0, input_count: u32 = 0, modes: u32 = 0, mode_count: u32 = 0, height: u32 = 0 }
 
-fn parts(charge: bool, brightness: bool, volume: bool, modes: u32) -> Parts {
-    let p = Parts { mode_count: modes }
+fn parts(charge: bool, brightness: bool, volume: bool, outputs: u32, inputs: u32, modes: u32) -> Parts {
+    let p = Parts { output_count: outputs, input_count: inputs, mode_count: modes }
     let y = PANEL_TITLE
     if charge {
         p.charge = y
@@ -52,6 +60,14 @@ fn parts(charge: bool, brightness: bool, volume: bool, modes: u32) -> Parts {
         p.volume = y
         y += SLIDER_ROW
     }
+    if outputs > 0 {
+        p.outputs = y
+        y += LIST_TITLE + outputs * DEVICE_ROW
+    }
+    if inputs > 0 {
+        p.inputs = y
+        y += LIST_TITLE + inputs * DEVICE_ROW
+    }
     if modes > 1 {
         p.modes = y
         y += MODE_ROWS
@@ -61,19 +77,29 @@ fn parts(charge: bool, brightness: bool, volume: bool, modes: u32) -> Parts {
 }
 
 fn parts_of(power: Power) -> Parts {
-    parts(!power.battery.is_empty(), power.brightness >= 0, power.volume >= 0, power.modes.len().to_u32())
+    parts(!power.battery.is_empty(), power.brightness >= 0, power.volume >= 0, power.outputs.len().to_u32(), power.inputs.len().to_u32(), power.modes.len().to_u32())
 }
 
 fn mode_width(count: u32) -> u32 {
     (PANEL_WIDTH - 28 - (count - 1) * 6) / count
 }
 
-/// What is at (`x`, `y`), and for a power mode which one.
+/// Which row of a list starting at `top` is at `y`, `count` when none is.
+fn row_at(top: u32, count: u32, y: u32) -> u32 {
+    if top == 0 || y < top + LIST_TITLE { return count }
+    std.num.min((y - top - LIST_TITLE) / DEVICE_ROW, count)
+}
+
+/// What is at (`x`, `y`), and for a device or a power mode which one.
 fn panel_spot(p: Parts, x: u32, y: u32) -> (u32, u32) {
     if p.brightness > 0 && y >= p.brightness && y < p.brightness + SLIDER_ROW { return (ON_BRIGHTNESS, 0) }
     if p.volume > 0 && y >= p.volume && y < p.volume + SLIDER_ROW {
         return (if x < TRACK_LEFT - 10 { ON_MUTE } else { ON_VOLUME }, 0)
     }
+    let out = row_at(p.outputs, p.output_count, y)
+    if out < p.output_count { return (ON_OUTPUT, out) }
+    let into = row_at(p.inputs, p.input_count, y)
+    if into < p.input_count { return (ON_INPUT, into) }
     if p.modes > 0 && y >= p.modes + 24 && y < p.modes + 56 && x >= 14 {
         let i = (x - 14) / (mode_width(p.mode_count) + 6)
         if i < p.mode_count { return (ON_MODE, i) }
@@ -168,11 +194,19 @@ fn read_sound(mut power: Power) needs { std.sys.Process } {
     }
 }
 
+fn read_devices(mut power: Power) needs { std.sys.Process } {
+    power.output = default_device("sink")
+    power.outputs = list_devices("sink", power.output.clone())
+    power.input = default_device("source")
+    power.inputs = list_devices("source", power.input.clone())
+}
+
 fn read_power() -> Power needs { std.sys.Fs, std.sys.Process } {
     let power = Power {}
     read_battery_details(mut power)
     read_brightness(mut power)
     read_sound(mut power)
+    read_devices(mut power)
     power.modes = mode_names(output("powerprofilesctl\nlist"))
     if !power.modes.is_empty() { power.mode = output("powerprofilesctl\nget").trim().clone() }
     power
@@ -207,8 +241,25 @@ fn draw_slider(y: u32, art: str, percent: i32, faded: bool, value: str, accent: 
     let _ = Bar.text(TRACK_RIGHT + 16, y + 4, std.bytes.of_str(value), DIM)
 }
 
-/// `chosen` is the slider the arrows move.
-fn draw_panel(power: Power, p: Parts, chosen: u32, accent: u32) needs { Bar } {
+/// A titled list, the one in use filled with the accent and the one under the pointer
+/// (`over`, the number of rows when none) lit.
+fn draw_devices(top: u32, title: str, devices: Vec<Device>, current: str, over: u32, accent: u32) needs { Bar } {
+    let _ = Bar.small(14, top - 4, std.bytes.of_str(title), DIM)
+    for i in 0..devices.len() {
+        let y = top + LIST_TITLE + i.to_u32() * DEVICE_ROW
+        let on = devices[i].name == current
+        if on {
+            Bar.round(10, y, PANEL_WIDTH - 20, DEVICE_ROW - 2, 8, accent)
+        } else if i.to_u32() == over {
+            Bar.round(10, y, PANEL_WIDTH - 20, DEVICE_ROW - 2, 8, CONTROL)
+        }
+        let label = fitted(devices[i].label.clone(), PANEL_WIDTH - 44)
+        let _ = Bar.small(22, y - 1, std.bytes.of_str(label), if on { ON_ACCENT } else { FOREGROUND })
+    }
+}
+
+/// `chosen` is the slider the arrows move, (`over`, `which`) what the pointer is on.
+fn draw_panel(power: Power, p: Parts, chosen: u32, over: u32, which: u32, accent: u32) needs { Bar } {
     card(0, 0, PANEL_WIDTH, p.height)
     let title = if power.battery.is_empty() { "sound and display" } else { "battery" }
     let _ = Bar.text(14, 8, std.bytes.of_str(title), FOREGROUND)
@@ -228,6 +279,12 @@ fn draw_panel(power: Power, p: Parts, chosen: u32, accent: u32) needs { Bar } {
     if p.volume > 0 {
         let value = if power.muted { "muted" } else { "${power.volume}%" }
         draw_slider(p.volume, if power.muted { MUTED } else { SPEAKER }, power.volume, power.muted, value, if chosen == ON_VOLUME { RED_TEXT } else { accent })
+    }
+    if p.outputs > 0 {
+        draw_devices(p.outputs, "output", power.outputs, power.output.clone(), if over == ON_OUTPUT { which } else { p.output_count }, accent)
+    }
+    if p.inputs > 0 {
+        draw_devices(p.inputs, "input", power.inputs, power.input.clone(), if over == ON_INPUT { which } else { p.input_count }, accent)
     }
     if p.modes > 0 {
         let _ = Bar.small(14, p.modes - 4, std.bytes.of_str("power mode"), DIM)
@@ -260,6 +317,15 @@ fn press_panel(mut power: Power, p: Parts, x: u32, y: u32, mut chosen: u32, mut 
     } else if what == ON_MUTE {
         change_volume("set-mute", "toggle")
         power.muted = !power.muted
+    } else if what == ON_OUTPUT {
+        use_device("sink", power.outputs[which.to_u64()].name.clone())
+        // Another device has a level of its own.
+        power.volume = -1
+        read_sound(mut power)
+        read_devices(mut power)
+    } else if what == ON_INPUT {
+        use_device("source", power.inputs[which.to_u64()].name.clone())
+        read_devices(mut power)
     } else if what == ON_MODE {
         power.mode = power.modes[which.to_u64()].clone()
         let _ = output("powerprofilesctl\nset\n${power.mode}")
@@ -284,11 +350,13 @@ fn run_panel(config: Config) -> u8 needs { Bar, std.sys.Fs, std.sys.Process } {
     let held = ON_NOTHING
     let value: u32 = 0
     let extra: u32 = 0
+    let over = ON_NOTHING
+    let which: u32 = 0
     loop {
         let event = Bar.next(mut value, mut extra)
         let p = parts_of(power)
         if event == EVENT_DRAW {
-            draw_panel(power, p, chosen, config.accent)
+            draw_panel(power, p, chosen, over, which, config.accent)
         } else if event == EVENT_CLICK {
             press_panel(mut power, p, value, extra, mut chosen, mut held)
             Bar.redraw()
@@ -297,6 +365,14 @@ fn run_panel(config: Config) -> u8 needs { Bar, std.sys.Fs, std.sys.Process } {
             Bar.redraw()
         } else if event == EVENT_HOVER {
             held = ON_NOTHING
+            let (what, row) = panel_spot(p, value, extra)
+            // Only the lists light up under the pointer.
+            let lit = if what == ON_OUTPUT || what == ON_INPUT { what } else { ON_NOTHING }
+            if lit != over || row != which {
+                over = lit
+                which = row
+                Bar.redraw()
+            }
         } else if event == EVENT_SCROLL {
             let (what, _) = panel_spot(p, TRACK_LEFT, value)
             if what == ON_BRIGHTNESS || what == ON_VOLUME { nudge(mut power, what, extra == 1) }
@@ -324,14 +400,19 @@ fn run_panel(config: Config) -> u8 needs { Bar, std.sys.Fs, std.sys.Process } {
 }
 
 test "the panel only has what the machine has" {
-    let all = parts(true, true, true, 3)
-    let none = parts(false, false, true, 0)
+    let all = parts(true, true, true, 2, 1, 3)
+    let none = parts(false, false, true, 0, 0, 0)
     assert all.height > none.height && none.brightness == 0 && none.modes == 0
     assert panel_spot(all, 150, all.brightness + 5).0 == ON_BRIGHTNESS
     assert panel_spot(all, 20, all.volume + 5).0 == ON_MUTE
     assert panel_spot(all, 150, all.volume + 5).0 == ON_VOLUME
     assert panel_spot(all, PANEL_WIDTH - 20, all.modes + 30).1 == 2
     assert panel_spot(none, 150, 20).0 == ON_NOTHING
+    let (second, row) = panel_spot(all, 150, all.outputs + LIST_TITLE + DEVICE_ROW + 5)
+    assert second == ON_OUTPUT && row == 1
+    assert panel_spot(all, 150, all.inputs + LIST_TITLE + 5).0 == ON_INPUT
+    assert panel_spot(all, 150, all.inputs + 5).0 == ON_NOTHING
+    assert none.outputs == 0 && all.inputs > all.outputs
     assert slider_at(0) == 0 && slider_at(TRACK_RIGHT) == 100 && slider_at(PANEL_WIDTH) == 100
 }
 
