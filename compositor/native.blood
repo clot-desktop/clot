@@ -318,8 +318,8 @@ fn copy_rects(picture: Picture, frame: u64, drawn: u32, rects: Vec<Area>) needs 
         return
     }
     for r in rects {
-        let x = r.x.to_u64()
-        for row in r.y..(r.y + r.height) {
+        let x = r.x.to_u32().to_u64()
+        for row in r.y.to_u32()..bottom_of(r).to_u32() {
             let y = row.to_u64()
             let _ = Sys.copy(picture.pixels + y * picture.pitch.to_u64() + x * 4, frame + (y * picture.width.to_u64() + x) * 4, r.width.to_u64() * 4)
         }
@@ -342,8 +342,8 @@ fn page_flip(card: i32, output: Output, fb: u32, request: u64) -> bool needs { S
 fn mark_dirty(card: i32, fb: u32, rects: Vec<Area>, dirty: u64, clips: u64) needs { Sys, std.Unsafe } {
     for i in 0..rects.len() {
         let r = rects[i]
-        put(clips, i * 2, r.x + r.y * 65536)
-        put(clips, i * 2 + 1, r.x + r.width + (r.y + r.height) * 65536)
+        put(clips, i * 2, r.x.to_u32() + r.y.to_u32() * 65536)
+        put(clips, i * 2 + 1, right_of(r).to_u32() + bottom_of(r).to_u32() * 65536)
     }
     put(dirty, 0, fb)
     put(dirty, 3, rects.len().to_u32())

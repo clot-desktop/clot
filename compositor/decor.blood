@@ -37,24 +37,24 @@ fn text_width(text: str) -> u32 {
 }
 
 /// Writes `text`, smoothed over whatever is there, stopping before `limit`.
-fn draw_text(screen: Screen, x: u32, y: u32, limit: u32, text: str, color: u32) needs { Sys, std.Unsafe } {
+fn draw_text(screen: Screen, x: i32, y: i32, limit: i32, text: str, color: u32) needs { Sys, std.Unsafe } {
     let at = x
     for c in text.chars() {
         let shape = shape_of(c)
         let width = byte_at(shape, 0)
-        if at + width > limit { return }
+        if at + width.to_i32() > limit { return }
         if screen.gpu != 0 {
             gpu_letter(screen, at, y, c, width, color)
-            at += width
+            at += width.to_i32()
             continue
         }
         for row in 0..LINE {
             for col in 0..width {
                 let cover = byte_at(shape, 2 + (row * width + col).to_u64() * 2)
-                if cover > 0 { blend(screen, at + col, y + row, color, cover + cover / 128) }
+                if cover > 0 { blend(screen, at + col.to_i32(), y + row.to_i32(), color, cover + cover / 128) }
             }
         }
-        at += width
+        at += width.to_i32()
     }
 }
 
@@ -82,10 +82,10 @@ struct Piece { clip: Area, cover: u32 }
 /// `area` without its corners of radius `radius`: what is between the rows that have them.
 fn solid_part(area: Area, radius: u32, round_top: bool) -> Area {
     let top: u32 = if round_top { radius } else { 0 }
-    Area { x: area.x, y: area.y + top, width: area.width, height: less(area.height, top + radius) }
+    Area { x: area.x, y: area.y + top.to_i32(), width: area.width, height: less(area.height, top + radius) }
 }
 
-fn add_piece(mut pieces: Vec<Piece>, clip: Area, x: u32, y: u32, width: u32, height: u32, cover: u32) {
+fn add_piece(mut pieces: Vec<Piece>, clip: Area, x: i32, y: i32, width: u32, height: u32, cover: u32) {
     let part = overlap(clip, Area { x: x, y: y, width: width, height: height })
     if !is_empty(part) && cover > 0 { pieces.push(Piece { clip: part, cover: cover }) }
 }
@@ -98,29 +98,29 @@ fn rounded_pieces(area: Area, radius: u32, round_top: bool, clip: Area) -> Vec<P
     let r = min(radius, min(area.width, area.height) / 2)
     let middle = solid_part(area, r, round_top)
     add_piece(mut pieces, clip, middle.x, middle.y, middle.width, middle.height, 256)
-    let right = area.x + area.width
+    let right = right_of(area)
     let sides: [u32; 2] = [0, 1]
     for side in sides {
         // 0 is the bottom, 1 the top.
         if side == 1 && !round_top {
             continue
         }
-        let band = Area { x: area.x, y: if side == 1 { area.y } else { area.y + area.height - r }, width: area.width, height: r }
+        let band = Area { x: area.x, y: if side == 1 { area.y } else { bottom_of(area) - r.to_i32() }, width: area.width, height: r }
         if is_empty(overlap(clip, band)) { continue }
-        add_piece(mut pieces, clip, area.x + r, band.y, less(area.width, r * 2), r, 256)
+        add_piece(mut pieces, clip, area.x + r.to_i32(), band.y, less(area.width, r * 2), r, 256)
         for row in 0..r {
-            let y = if side == 1 { area.y + row } else { area.y + area.height - 1 - row }
+            let y = if side == 1 { area.y + row.to_i32() } else { bottom_of(area) - 1 - row.to_i32() }
             // The pixels of the curve one by one, and the rest of the row at once.
             let col: u32 = 0
             while col < r {
                 let cover = inside_corner(col, row, r)
                 if cover == 256 { break }
-                add_piece(mut pieces, clip, area.x + col, y, 1, 1, cover)
-                add_piece(mut pieces, clip, right - 1 - col, y, 1, 1, cover)
+                add_piece(mut pieces, clip, area.x + col.to_i32(), y, 1, 1, cover)
+                add_piece(mut pieces, clip, right - 1 - col.to_i32(), y, 1, 1, cover)
                 col += 1
             }
-            add_piece(mut pieces, clip, area.x + col, y, r - col, 1, 256)
-            add_piece(mut pieces, clip, right - r, y, r - col, 1, 256)
+            add_piece(mut pieces, clip, area.x + col.to_i32(), y, r - col, 1, 256)
+            add_piece(mut pieces, clip, right - r.to_i32(), y, r - col, 1, 256)
         }
     }
     pieces
@@ -135,25 +135,24 @@ fn fill_rounded(screen: Screen, area: Area, radius: u32, round_top: bool, within
 }
 
 /// A round button of radius `r` centered on (`x`, `y`).
-fn disc(screen: Screen, x: u32, y: u32, r: u32, color: u32) needs { Sys, std.Unsafe } {
-    let square = Area { x: less(x, r), y: less(y, r), width: r * 2, height: r * 2 }
+fn disc(screen: Screen, x: i32, y: i32, r: u32, color: u32) needs { Sys, std.Unsafe } {
+    let square = Area { x: x - r.to_i32(), y: y - r.to_i32(), width: r * 2, height: r * 2 }
     fill_rounded(screen, square, r, true, square, color)
 }
 
 /// The title bar sits on top of the window's own area: the name in the middle, three round
 /// buttons on the right.
 fn draw_title(sf: Surface, area: Area, focused: bool, hover: u32, skin: Skin, screen: Screen) needs { Sys, std.Unsafe } {
-    let width = area.width
-    let top = less(area.y, TITLE)
+    let top = area.y - TITLE.to_i32()
     let color = if focused { skin.text } else { skin.dim }
-    let buttons = less(area.x + width, BUTTON_WIDTH * 3 + BUTTONS_END)
-    draw_text(screen, area.x + 12, top + (TITLE - LINE) / 2, buttons, sf.title, color)
+    let buttons = right_of(area) - (BUTTON_WIDTH * 3 + BUTTONS_END).to_i32()
+    draw_text(screen, area.x + 12, top + ((TITLE - LINE) / 2).to_i32(), buttons, sf.title, color)
 
-    let middle = top + TITLE / 2
+    let middle = top + (TITLE / 2).to_i32()
     let round = if focused { skin.button } else { skin.bar }
-    let hide = buttons + BUTTON_WIDTH / 2
-    let grow = hide + BUTTON_WIDTH
-    let close = grow + BUTTON_WIDTH
+    let hide = buttons + (BUTTON_WIDTH / 2).to_i32()
+    let grow = hide + BUTTON_WIDTH.to_i32()
+    let close = grow + BUTTON_WIDTH.to_i32()
     let under_hide = if hover == HIDE { BUTTON_HOVER } else { round }
     let under_grow = if hover == MAXIMIZE { BUTTON_HOVER } else { round }
     // Square themes show bare symbols, and only a button under the pointer gets a ground.
@@ -162,16 +161,16 @@ fn draw_title(sf: Surface, area: Area, focused: bool, hover: u32, skin: Skin, sc
     if !flat || hover == HIDE { disc(screen, hide, middle, 10, under_hide) }
     if !flat || hover == MAXIMIZE { disc(screen, grow, middle, 10, under_grow) }
     if !flat || hover == CLOSE { disc(screen, close, middle, 10, closing) }
-    fill(screen, Area { x: less(hide, 4), y: middle + 2, width: 8, height: 2 }, color)
-    fill(screen, Area { x: less(grow, 4), y: less(middle, 4), width: 8, height: 8 }, color)
+    fill(screen, Area { x: hide - 4, y: middle + 2, width: 8, height: 2 }, color)
+    fill(screen, Area { x: grow - 4, y: middle - 4, width: 8, height: 8 }, color)
     // Hollow: what is behind the square's middle shows again.
     let inside = if !flat || hover == MAXIMIZE { under_grow } else if focused { skin.bar } else { skin.bar_idle }
-    fill(screen, Area { x: less(grow, 3), y: less(middle, 3), width: 6, height: 6 }, inside)
+    fill(screen, Area { x: grow - 3, y: middle - 3, width: 6, height: 6 }, inside)
     // White on a colored disc; in the accent when there is none.
     let cross: u32 = if !flat && focused || hover == CLOSE { 0xf2f2f2 } else if flat { skin.accent } else { color }
     for i in 0u32..8 {
-        fill(screen, Area { x: less(close, 4) + i, y: less(middle, 4) + i, width: 2, height: 1 }, cross)
-        fill(screen, Area { x: close + 3 - i, y: less(middle, 4) + i, width: 2, height: 1 }, cross)
+        fill(screen, Area { x: close - 4 + i.to_i32(), y: middle - 4 + i.to_i32(), width: 2, height: 1 }, cross)
+        fill(screen, Area { x: close + 3 - i.to_i32(), y: middle - 4 + i.to_i32(), width: 2, height: 1 }, cross)
     }
 }
 
@@ -179,13 +178,14 @@ fn draw_title(sf: Surface, area: Area, focused: bool, hover: u32, skin: Skin, sc
 fn title_part(sf: Surface, x: u32, y: u32) -> u32 {
     if !sf.decorated || sf.hidden || sf.minimized || !sf.mapped { return 0 }
     let (width, _) = view_size(sf)
-    if x < sf.x || x >= sf.x + width || y >= sf.y || y + TITLE < sf.y { return 0 }
-    let right = less(sf.x + width, BUTTONS_END)
-    if x >= less(right, BUTTON_WIDTH) {
+    let (at, down) = (x.to_i32(), y.to_i32())
+    if at < sf.x || at >= sf.x + width.to_i32() || down >= sf.y || down + TITLE.to_i32() < sf.y { return 0 }
+    let right = sf.x + width.to_i32() - BUTTONS_END.to_i32()
+    if at >= right - BUTTON_WIDTH.to_i32() {
         CLOSE
-    } else if x >= less(right, BUTTON_WIDTH * 2) {
+    } else if at >= right - (BUTTON_WIDTH * 2).to_i32() {
         MAXIMIZE
-    } else if x >= less(right, BUTTON_WIDTH * 3) {
+    } else if at >= right - (BUTTON_WIDTH * 3).to_i32() {
         HIDE
     } else {
         BAR
@@ -210,8 +210,8 @@ test "the pieces of a rounded area cover each of its pixels once or not at all" 
     for piece in rounded_pieces(area, 11, true, all) {
         let c = piece.clip
         assert contains(area, c)
-        for y in c.y..(c.y + c.height) {
-            for x in c.x..(c.x + c.width) { seen[(y * 100 + x).to_u64()] += 1 }
+        for y in c.y..bottom_of(c) {
+            for x in c.x..right_of(c) { seen[(y * 100 + x).to_u32().to_u64()] += 1 }
         }
     }
     let painted: u32 = 0

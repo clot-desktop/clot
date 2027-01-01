@@ -90,8 +90,8 @@ fn arrange_popups(mut c: Client, screen_width: u32, screen_height: u32) {
         }
         if at == c.surfaces.len() { continue }
         let parent = c.surfaces[at].parent
-        let base_x: u32 = 0
-        let base_y: u32 = 0
+        let base_x: i32 = 0
+        let base_y: i32 = 0
         let shown = false
         for i in 0..c.surfaces.len() {
             if c.surfaces[i].xdg == parent && parent != 0 {
@@ -101,16 +101,16 @@ fn arrange_popups(mut c: Client, screen_width: u32, screen_height: u32) {
             }
         }
         c.surfaces[at].hidden = !shown
-        let x = inside(signed(base_x) + signed(c.surfaces[at].popup_x), c.surfaces[at].want_width, screen_width)
-        let y = inside(signed(base_y) + signed(c.surfaces[at].popup_y), c.surfaces[at].want_height, screen_height)
-        c.surfaces[at].x = x
-        c.surfaces[at].y = y
+        let x = inside(base_x + signed(c.surfaces[at].popup_x), c.surfaces[at].want_width, screen_width)
+        let y = inside(base_y + signed(c.surfaces[at].popup_y), c.surfaces[at].want_height, screen_height)
+        c.surfaces[at].x = x.to_i32()
+        c.surfaces[at].y = y.to_i32()
         if c.surfaces[at].committed && c.surfaces[at].sent_width == 0 {
             let popup = c.surfaces[at].popup
             let xdg = c.surfaces[at].xdg
             let width = c.surfaces[at].want_width
             let height = c.surfaces[at].want_height
-            message(mut c.out, popup, 0, [unsigned(signed(x) - signed(base_x)), unsigned(signed(y) - signed(base_y)), width, height])
+            message(mut c.out, popup, 0, [unsigned(signed(x) - base_x), unsigned(signed(y) - base_y), width, height])
             c.serial += 1
             message(mut c.out, xdg, 0, [c.serial])
             c.surfaces[at].sent_width = width

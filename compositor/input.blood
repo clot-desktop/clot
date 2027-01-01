@@ -107,7 +107,8 @@ fn hit(sf: Surface, x: u32, y: u32) -> bool {
     } else {
         (sf.width, sf.height)
     }
-    sf.mapped && x >= sf.x && x < sf.x + width && y >= sf.y && y < sf.y + height
+    let (x, y) = (x.to_i32(), y.to_i32())
+    sf.mapped && x >= sf.x && x < sf.x + width.to_i32() && y >= sf.y && y < sf.y + height.to_i32()
 }
 
 /// The sides of a free window that the point would resize: a band around it. Apps with
@@ -118,10 +119,11 @@ fn edges_at(sf: Surface, x: u32, y: u32) -> u32 {
     if sf.snap != 0 && !sf.maximized { return snapped_edges(sf, x, y) }
     if sf.sent_states >= 2 { return 0 }
     let (width, height) = view_size(sf)
-    let right = sf.x + width
-    let bottom = sf.y + height
-    let inset: u32 = if sf.decorated { 3 } else { 0 }
-    let above: u32 = if sf.decorated { 0 } else { 8 }
+    let right = sf.x + width.to_i32()
+    let bottom = sf.y + height.to_i32()
+    let inset: i32 = if sf.decorated { 3 } else { 0 }
+    let above: i32 = if sf.decorated { 0 } else { 8 }
+    let (x, y) = (x.to_i32(), y.to_i32())
     if x + 8 < sf.x || x >= right + 8 || y + above < sf.y || y >= bottom + 8 { return 0 }
     let corner = sf.decorated && x + 16 >= right && y + 16 >= bottom
     let sides: u32 = 0
@@ -183,6 +185,12 @@ fn bounded(value: i32, low: u32, high: u32) -> u32 {
 /// past it, and a window only snaps after it.
 const UNSNAP: i32 = 8
 
+/// Where the content of a free window that tall may start: it may go out above or below,
+/// while a strip of it shows under the top bar and its title bar is not past the bottom.
+fn reachable_y(y: i32, height: u32, under_bar: i32, lowest: i32) -> i32 {
+    std.num.max(under_bar + KEEP_IN.to_i32() - height.to_i32(), std.num.min(y, lowest))
+}
+
 /// Follows the pointer with the window being dragged.
 fn drag_to(mut clients: Vec<Client>, mut seat: Seat) {
     let drag = seat.drag
@@ -192,6 +200,8 @@ fn drag_to(mut clients: Vec<Client>, mut seat: Seat) {
     let far = drag.far || dx <= -UNSNAP || dx >= UNSNAP || dy <= -UNSNAP || dy >= UNSNAP
     seat.drag.far = far
     seat.hint = 0
+    let under_bar = reserved_height(clients, false).to_i32()
+    let lowest = seat.height.to_i32() - KEEP_IN.to_i32()
     for c in mut clients {
         if c.id != drag.target.client { continue }
         for sf in mut c.surfaces {
@@ -210,9 +220,9 @@ fn drag_to(mut clients: Vec<Client>, mut seat: Seat) {
                 if !far { continue }
                 // Back to its own size, with the pointer the same way along its title bar.
                 let now = (seat.x / 256).to_i32()
-                let along = less((drag.x).to_u32(), sf.x) * sf.float_width / std.num.max(from.width, 1)
-                sf.float_x = bounded(now - along.to_i32(), 0, less(seat.width, 40))
-                sf.float_y = bounded(sf.y.to_i32() + dy, TITLE, less(seat.height, 40))
+                let along = span(sf.x, drag.x) * sf.float_width / std.num.max(from.width, 1)
+                sf.float_x = reachable_x(now - along.to_i32(), sf.float_width, seat.width)
+                sf.float_y = reachable_y(sf.y + dy, sf.float_height, under_bar, lowest)
                 sf.maximized = false
                 sf.snap = 0
                 sf.touched = true
@@ -222,9 +232,9 @@ fn drag_to(mut clients: Vec<Client>, mut seat: Seat) {
                 continue
             }
             if drag.mode == MOVING {
-                // Part of the title bar always stays reachable.
-                sf.float_x = bounded(from.x.to_i32() + dx, 0, less(seat.width, 40))
-                sf.float_y = bounded(from.y.to_i32() + dy, TITLE, less(seat.height, 40))
+                // It may go out of any side; a strip stays to get it back by.
+                sf.float_x = reachable_x(from.x + dx, from.width, seat.width)
+                sf.float_y = reachable_y(from.y + dy, from.height, under_bar, lowest)
                 if far { seat.hint = zone_at(seat.x / 256, seat.y / 256, seat.width, seat.height) }
                 continue
             }
@@ -239,13 +249,13 @@ fn drag_to(mut clients: Vec<Client>, mut seat: Seat) {
             // From the left or the top, the opposite side stays where it was.
             if drag.edges / 4 % 2 == 1 {
                 sf.float_width = bounded(width - dx, MIN_SIDE, seat.width)
-                sf.float_x = less(from.x + from.width, sf.float_width)
-                sf.keep_right = from.x + from.width
+                sf.float_x = right_of(from) - sf.float_width.to_i32()
+                sf.keep_right = right_of(from)
             }
             if drag.edges % 2 == 1 {
                 sf.float_height = bounded(height - dy, MIN_SIDE, seat.height)
-                sf.float_y = less(from.y + from.height, sf.float_height)
-                sf.keep_bottom = from.y + from.height
+                sf.float_y = bottom_of(from) - sf.float_height.to_i32()
+                sf.keep_bottom = bottom_of(from)
             }
         }
     }
@@ -410,8 +420,8 @@ fn local(c: Client, surface: u32, seat: Seat) -> (u32, u32) {
     for sf in c.surfaces {
         if sf.id == surface {
             // Signed: while a button is held the pointer may be left of or above it.
-            let x = seat.x.to_i32() - (sf.x * 256).to_i32() + (sf.geometry_x * 256).to_i32()
-            let y = seat.y.to_i32() - (sf.y * 256).to_i32() + (sf.geometry_y * 256).to_i32()
+            let x = seat.x.to_i32() - sf.x * 256 + (sf.geometry_x * 256).to_i32()
+            let y = seat.y.to_i32() - sf.y * 256 + (sf.geometry_y * 256).to_i32()
             return (unsigned(x), unsigned(y))
         }
     }
@@ -718,6 +728,49 @@ test "a free window follows its title bar and the front one wins" {
     }
     button(mut clients, mut seat, 0x110, 0)
     assert seat.drag.mode == 0
+}
+
+test "a free window goes out of any side and a strip stays to get it back" {
+    let c = Client { id: 7, fd: -1, out: std.bytes.Bytes.new() }
+    c.surfaces.push(Surface { id: 1, toplevel: 10, decorated: true, mapped: true, stack: 1, x: 100, y: 100, sent_width: 300, sent_height: 200, frames: [], pixels: [] })
+    let clients: Vec<Client> = []
+    clients.push(move c)
+    let seat = Seat { width: 960, height: 540 }
+    seat.x = 900 * 256
+    seat.y = 500 * 256
+    start_drag(clients, mut seat, Target { client: 7, surface: 1 }, MOVING, 0)
+    // Up and to the left, well past the screen.
+    seat.x = 0
+    seat.y = 0
+    drag_to(mut clients, mut seat)
+    for client in clients {
+        assert client.surfaces[0].float_x == -260 && client.surfaces[0].float_y == -160
+    }
+    // And down and to the right.
+    start_drag(clients, mut seat, Target { client: 7, surface: 1 }, MOVING, 0)
+    seat.x = 1900 * 256
+    seat.y = 1900 * 256
+    drag_to(mut clients, mut seat)
+    for client in clients {
+        assert client.surfaces[0].float_x == 920 && client.surfaces[0].float_y == 500
+    }
+}
+
+test "alt and a drag bring back a window whose title bar is out of sight" {
+    let c = Client { id: 7, fd: -1, out: std.bytes.Bytes.new() }
+    c.surfaces.push(Surface { id: 1, toplevel: 10, decorated: true, mapped: true, stack: 1, x: -260, y: -160, sent_width: 300, sent_height: 200, frames: [], pixels: [] })
+    let clients: Vec<Client> = []
+    clients.push(move c)
+    // Alt is the fourth modifier.
+    let seat = Seat { width: 960, height: 540, depressed: 8, x: 10 * 256, y: 35 * 256, pointer: Target { client: 7, surface: 1 } }
+    button(mut clients, mut seat, 0x110, 1)
+    assert seat.drag.mode == MOVING
+    seat.x = 200 * 256
+    seat.y = 300 * 256
+    drag_to(mut clients, mut seat)
+    for client in clients {
+        assert client.surfaces[0].float_x == -70 && client.surfaces[0].float_y == 105
+    }
 }
 
 test "a destroyed surface is not named again" {

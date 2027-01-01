@@ -67,7 +67,7 @@ fn snapped_frame(snap: u32, split: Split, top: u32, width: u32, usable: u32) -> 
     let right = if has(snap, LEFT) { less(across, GAP / 2) } else { less(width, GAP) }
     let high = if has(snap, BOTTOM) { down + GAP / 2 } else { top + GAP }
     let low = if has(snap, TOP) { less(down, GAP / 2) } else { less(usable, GAP) }
-    Area { x: left, y: high, width: less(right, left), height: less(low, high) }
+    Area { x: left.to_i32(), y: high.to_i32(), width: less(right, left), height: less(low, high) }
 }
 
 /// The sides of a snapped window that face the middle of the screen: those can be dragged.
@@ -84,17 +84,19 @@ fn inner_edges(snap: u32) -> u32 {
 fn outer_frame(sf: Surface) -> Area {
     let (width, height) = view_size(sf)
     let title: u32 = if sf.decorated { TITLE } else { 0 }
-    Area { x: sf.x, y: less(sf.y, title), width: width, height: height + title }
+    Area { x: sf.x, y: sf.y - title.to_i32(), width: width, height: height + title }
 }
 
 /// The inner edges of a snapped window that the point would drag.
 fn snapped_edges(sf: Surface, x: u32, y: u32) -> u32 {
     let frame = outer_frame(sf)
-    let right = frame.x + frame.width
-    let bottom = frame.y + frame.height
-    if x + HOLD < frame.x || x >= right + HOLD || y + HOLD < frame.y || y >= bottom + HOLD { return 0 }
+    let right = right_of(frame)
+    let bottom = bottom_of(frame)
+    let (x, y) = (x.to_i32(), y.to_i32())
+    let hold = HOLD.to_i32()
+    if x + hold < frame.x || x >= right + hold || y + hold < frame.y || y >= bottom + hold { return 0 }
     // Under our own title bar the grip starts a little inside; other apps keep their edges.
-    let inset: u32 = if sf.decorated { 3 } else { 0 }
+    let inset: i32 = if sf.decorated { 3 } else { 0 }
     let edges = inner_edges(sf.snap)
     let found: u32 = 0
     if has(edges, LEFT) && x < frame.x + inset { found += LEFT }
@@ -196,9 +198,14 @@ fn part_way(a: u32, b: u32, at: u32) -> u32 {
     ((a.to_u64() * (256 - at).to_u64() + b.to_u64() * at.to_u64()) / 256).to_u32()
 }
 
+/// The same for a place, which may be left of the screen or above it.
+fn slide(a: i32, b: i32, at: u32) -> i32 {
+    (a * (256 - at.to_i32()) + b * at.to_i32()) / 256
+}
+
 /// `from` on its way to `to`, `at` out of 256.
 fn between(from: Area, to: Area, at: u32) -> Area {
-    Area { x: part_way(from.x, to.x, at), y: part_way(from.y, to.y, at), width: part_way(from.width, to.width, at), height: part_way(from.height, to.height, at) }
+    Area { x: slide(from.x, to.x, at), y: slide(from.y, to.y, at), width: part_way(from.width, to.width, at), height: part_way(from.height, to.height, at) }
 }
 
 /// Moves the outline towards where the dragged window would land. True while it moves.
@@ -235,9 +242,9 @@ fn paint_preview(area: Area, skin: Skin, screen: Screen) needs { Sys, std.Unsafe
     let tint = Screen { pixels: screen.pixels, width: screen.width, height: screen.height, clip: screen.clip, alpha: TINT, gpu: screen.gpu }
     fill(tint, area, skin.accent)
     fill(screen, Area { x: area.x, y: area.y, width: area.width, height: 2 }, skin.accent)
-    fill(screen, Area { x: area.x, y: area.y + less(area.height, 2), width: area.width, height: 2 }, skin.accent)
+    fill(screen, Area { x: area.x, y: area.y + less(area.height, 2).to_i32(), width: area.width, height: 2 }, skin.accent)
     fill(screen, Area { x: area.x, y: area.y, width: 2, height: area.height }, skin.accent)
-    fill(screen, Area { x: area.x + less(area.width, 2), y: area.y, width: 2, height: area.height }, skin.accent)
+    fill(screen, Area { x: area.x + less(area.width, 2).to_i32(), y: area.y, width: 2, height: area.height }, skin.accent)
 }
 
 /// Two windows of one app on a 1000 by 600 screen with a bar of 30 on top, placed and
@@ -301,16 +308,16 @@ test "dragging a title bar to an edge snaps, and away again gives back the size"
     let (clients, seat) = two_windows()
     drag_pointer(mut clients, mut seat, (200, 85), (0, 300))
     let left = frame_of(clients, 1)
-    assert left.x == GAP && left.y == 30 + GAP && left.width == 500 - GAP - GAP / 2 && left.height == 570 - GAP * 2
+    assert left.x == GAP.to_i32() && left.y == 30 + GAP.to_i32() && left.width == 500 - GAP - GAP / 2 && left.height == 570 - GAP * 2
     // The right half, and the bottom right quarter.
     drag_pointer(mut clients, mut seat, (600, 135), (999, 300))
     let right = frame_of(clients, 2)
-    assert right.x == 500 + GAP / 2 && right.width == left.width
-    drag_pointer(mut clients, mut seat, (600, right.y + 10), (999, 599))
+    assert right.x == 500 + (GAP / 2).to_i32() && right.width == left.width
+    drag_pointer(mut clients, mut seat, (600, right.y.to_u32() + 10), (999, 599))
     let corner = frame_of(clients, 2)
-    assert corner.y == 30 + 285 + GAP / 2 && corner.height == 285 - GAP - GAP / 2
+    assert corner.y == 30 + 285 + (GAP / 2).to_i32() && corner.height == 285 - GAP - GAP / 2
 
-    drag_pointer(mut clients, mut seat, (200, left.y + 10), (400, 200))
+    drag_pointer(mut clients, mut seat, (200, left.y.to_u32() + 10), (400, 200))
     let free = frame_of(clients, 1)
     assert free.width == 300 && free.height == 200 + TITLE
 }
@@ -326,8 +333,8 @@ test "resizing a snapped window resizes its neighbour" {
     drag_pointer(mut clients, mut seat, (503, 300), (603, 300))
     let left = frame_of(clients, 1)
     let right = frame_of(clients, 2)
-    assert left.x + left.width == 600 - GAP / 2 && right.x == 600 + GAP / 2
-    assert right.x + right.width == 1000 - GAP
+    assert right_of(left) == 600 - (GAP / 2).to_i32() && right.x == 600 + (GAP / 2).to_i32()
+    assert right_of(right) == 1000 - GAP.to_i32()
     // Never narrower than a fifth.
     drag_pointer(mut clients, mut seat, (603, 300), (5, 300))
     assert frame_of(clients, 1).width == 200 - GAP - GAP / 2

@@ -241,13 +241,13 @@ fn gpu_surface(screen: Screen, sf: Surface, part: Area, from: (f32, f32, f32, f3
 }
 
 /// A letter with its top left corner at (`x`, `y`). `screen.gpu` is the picture of them.
-fn gpu_letter(screen: Screen, x: u32, y: u32, c: u32, width: u32, color: u32) needs { Sys } {
+fn gpu_letter(screen: Screen, x: i32, y: i32, c: u32, width: u32, color: u32) needs { Sys } {
     let part = visible_part(screen, Area { x: x, y: y, width: width, height: LINE })
     if part.width == 0 || part.height == 0 { return }
     Sys.gl_bind_texture(GL_TEXTURE_2D, screen.gpu)
     let wide = (LETTER_PLACES * CELL).to_f32()
     let tall = LINE.to_f32()
-    let left = (letter_slot(c) * CELL + part.x - x).to_f32()
+    let left = (letter_slot(c) * CELL + (part.x - x).to_u32()).to_f32()
     let source = (left / wide, (part.y - y).to_f32() / tall, part.width.to_f32() / wide, part.height.to_f32() / tall)
     quad(screen, part, source, color, screen.alpha, LETTER)
 }
@@ -270,8 +270,8 @@ fn upload_surface(mut sf: Surface) needs { Sys, std.Unsafe } {
     } else {
         let part = overlap(sf.changed, Area { x: 0, y: 0, width: sf.width, height: sf.height })
         if is_empty(part) { return }
-        let from = pixels + (part.y * sf.width + part.x).to_u64() * 4
-        Sys.gl_texture_part(GL_TEXTURE_2D, 0, part.x.to_i32(), part.y.to_i32(), part.width.to_i32(), part.height.to_i32(), GL_ARRAY, GL_BYTE, from)
+        let from = pixels + (part.y.to_u32() * sf.width + part.x.to_u32()).to_u64() * 4
+        Sys.gl_texture_part(GL_TEXTURE_2D, 0, part.x, part.y, part.width.to_i32(), part.height.to_i32(), GL_ARRAY, GL_BYTE, from)
     }
     Sys.gl_pixel_store(0x0CF2, 0)
 }
@@ -304,7 +304,7 @@ fn read_back(rects: Vec<Area>, to: u64, width: u32) needs { Sys } {
     Sys.gl_pixel_store(0x0D02, width.to_i32())
     for r in rects {
         // GL_BGRA_EXT: the order we compose in.
-        Sys.gl_read_pixels(r.x.to_i32(), r.y.to_i32(), r.width.to_i32(), r.height.to_i32(), 0x80E1, GL_BYTE, to + (r.y * width + r.x).to_u64() * 4)
+        Sys.gl_read_pixels(r.x, r.y, r.width.to_i32(), r.height.to_i32(), 0x80E1, GL_BYTE, to + (r.y.to_u32() * width + r.x.to_u32()).to_u64() * 4)
     }
     Sys.gl_pixel_store(0x0D02, 0)
 }

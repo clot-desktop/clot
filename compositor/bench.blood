@@ -13,7 +13,7 @@ fn solid(width: u32, height: u32, color: u32) -> Vec<u32> {
 }
 
 fn bench_window(id: u32, x: u32, y: u32) -> Surface {
-    Surface { id: id, toplevel: id + 100, order: id, stack: id, decorated: true, mapped: true, seen: true, x: x, y: y, width: 1200, height: 800, sent_width: 1200, sent_height: 800, title: "a window with a title", frames: [], pixels: solid(1200, 800, 0x303030) }
+    Surface { id: id, toplevel: id + 100, order: id, stack: id, decorated: true, mapped: true, seen: true, x: x.to_i32(), y: y.to_i32(), width: 1200, height: 800, sent_width: 1200, sent_height: 800, title: "a window with a title", frames: [], pixels: solid(1200, 800, 0x303030) }
 }
 
 fn bench_desktop() -> Desktop {
@@ -42,7 +42,7 @@ fn change(mut d: Desktop, what: u32, n: u64) {
             if sf.id != 12 { continue }
             if what == 1 { sf.changed = Area { x: 40, y: 40, width: 10, height: 20 } }
             if what == 2 { sf.changed = Area { x: 0, y: 0, width: 1200, height: 800 } }
-            if what == 3 { sf.x = 500 + (n % 2).to_u32() * 8 }
+            if what == 3 { sf.x = (500 + (n % 2).to_u32() * 8).to_i32() }
             if what == 4 { sf.shade = 100 + (n % 2).to_u32() * 50 }
             if what == 5 { sf.drawn = Area { x: 200, y: 200, width: 1400 + (n % 2).to_u32() * 8, height: 800 } }
         }

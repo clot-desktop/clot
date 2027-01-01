@@ -44,8 +44,8 @@ struct Surface {
     title: str = ""
     /// Where a free window is and how big: its content, the title bar goes above. A zero
     /// width means it has not been placed yet.
-    float_x: u32 = 0
-    float_y: u32 = 0
+    float_x: i32 = 0
+    float_y: i32 = 0
     float_width: u32 = 0
     float_height: u32 = 0
     /// Higher is in front.
@@ -56,8 +56,8 @@ struct Surface {
     geometry_width: u32 = 0
     geometry_height: u32 = 0
     /// While resizing from the left or the top, the side that stays put.
-    keep_right: u32 = 0
-    keep_bottom: u32 = 0
+    keep_right: i32 = 0
+    keep_bottom: i32 = 0
     /// Sub-surfaces: the object, the surface it sits on and where (signed).
     sub: u32 = 0
     sub_parent: u32 = 0
@@ -93,8 +93,8 @@ struct Surface {
     interactive: bool = false
     sent_width: u32 = 0
     sent_height: u32 = 0
-    x: u32 = 0
-    y: u32 = 0
+    x: i32 = 0
+    y: i32 = 0
     width: u32 = 0
     height: u32 = 0
     mapped: bool = false
@@ -130,23 +130,37 @@ struct Screen {
     gpu: u32 = 0
 }
 
-/// A rectangle on the screen.
+/// A rectangle. It may start left of the screen or above it, as a window pushed out does.
 @derive(Copy)
-struct Area { x: u32, y: u32, width: u32, height: u32 }
+struct Area { x: i32, y: i32, width: u32, height: u32 }
+
+/// The first column past an area, and the first row past it.
+fn right_of(a: Area) -> i32 { a.x + a.width.to_i32() }
+fn bottom_of(a: Area) -> i32 { a.y + a.height.to_i32() }
+
+/// How many pixels there are from `from` up to `to`, none when it is not past it.
+fn span(from: i32, to: i32) -> u32 {
+    if to > from { (to - from).to_u32() } else { 0 }
+}
+
+/// Where a point of the screen is in memory laid out like it.
+fn index_of(screen: Screen, x: i32, y: i32) -> u64 {
+    (y.to_u32() * screen.width + x.to_u32()).to_u64()
+}
 
 /// Master and stack: one window fills the space; with more, the first keeps the left half
 /// and the rest share the right one. `top` is where the space below the bars begins.
 fn tile(index: u32, count: u32, top: u32, screen_width: u32, screen_height: u32) -> Area {
     let full = less(screen_height, top)
     let area = if count < 2 {
-        Area { x: 0, y: top, width: screen_width, height: full }
+        Area { x: 0, y: top.to_i32(), width: screen_width, height: full }
     } else if index == 0 {
-        Area { x: 0, y: top, width: screen_width / 2, height: full }
+        Area { x: 0, y: top.to_i32(), width: screen_width / 2, height: full }
     } else {
         let each = full / (count - 1)
-        Area { x: screen_width / 2, y: top + (index - 1) * each, width: screen_width / 2, height: each }
+        Area { x: (screen_width / 2).to_i32(), y: (top + (index - 1) * each).to_i32(), width: screen_width / 2, height: each }
     }
-    Area { x: area.x + GAP, y: area.y + GAP, width: less(area.width, GAP * 2), height: less(area.height, GAP * 2) }
+    Area { x: area.x + GAP.to_i32(), y: area.y + GAP.to_i32(), width: less(area.width, GAP * 2), height: less(area.height, GAP * 2) }
 }
 
 /// The height that bars take at the top, or at the bottom.
@@ -248,7 +262,7 @@ fn arrange(mut clients: Vec<Client>, focused: Target, placements: Vec<Placement>
     let usable = less(height, reserved_height(clients, true))
     let orders = window_orders(clients)
     // Where windows already are, so that a new one does not land exactly on another.
-    let taken: Vec<(u32, u32)> = []
+    let taken: Vec<(i32, i32)> = []
     for c in clients {
         for sf in c.surfaces {
             if sf.toplevel != 0 && sf.float_width != 0 { taken.push((sf.float_x, sf.float_y)) }
@@ -273,7 +287,7 @@ fn arrange(mut clients: Vec<Client>, focused: Target, placements: Vec<Placement>
                     } else {
                         tile(place_of(orders, sf.order), orders.len().to_u32(), reserved, width, usable)
                     }
-                    Area { x: frame.x, y: frame.y + title, width: frame.width, height: less(frame.height, title) }
+                    Area { x: frame.x, y: frame.y + title.to_i32(), width: frame.width, height: less(frame.height, title) }
                 } else {
                     Area { x: sf.float_x, y: sf.float_y, width: sf.float_width, height: sf.float_height }
                 }
@@ -294,8 +308,8 @@ fn arrange(mut clients: Vec<Client>, focused: Target, placements: Vec<Placement>
                 }
                 if !filled {
                     let (shown_width, shown_height) = view_size(sf)
-                    if sf.keep_right != 0 { sf.x = less(sf.keep_right, shown_width) }
-                    if sf.keep_bottom != 0 { sf.y = less(sf.keep_bottom, shown_height) }
+                    if sf.keep_right != 0 { sf.x = sf.keep_right - shown_width.to_i32() }
+                    if sf.keep_bottom != 0 { sf.y = sf.keep_bottom - shown_height.to_i32() }
                 }
             } else if sf.role != 0 {
                 // The screen may have changed size since this surface was told its own.
@@ -306,8 +320,8 @@ fn arrange(mut clients: Vec<Client>, focused: Target, placements: Vec<Placement>
                     sf.sent_height = h
                 }
                 let (x, y) = position(sf, reserved, width, height)
-                sf.x = x
-                sf.y = y
+                sf.x = x.to_i32()
+                sf.y = y.to_i32()
             }
         }
         // After the windows, which menus hang from.
@@ -337,12 +351,20 @@ fn place_new(mut sf: Surface, top: u32, screen_width: u32, usable: u32) {
     sf.float_width = screen_width * 3 / 5
     sf.float_height = room * 7 / 10
     let step = less(sf.order, 1) % 6
-    sf.float_x = screen_width / 10 + step * 40
-    sf.float_y = top + title + 20 + step * 32
+    sf.float_x = (screen_width / 10 + step * 40).to_i32()
+    sf.float_y = (top + title + 20 + step * 32).to_i32()
+}
+
+/// How much of a window stays on the screen however far it is pushed out, to get it back by.
+const KEEP_IN: u32 = 40
+
+/// Where a free window of that width may start: partly out on either side, never gone.
+fn reachable_x(x: i32, width: u32, screen_width: u32) -> i32 {
+    std.num.max(KEEP_IN.to_i32() - width.to_i32(), std.num.min(x, screen_width.to_i32() - KEEP_IN.to_i32()))
 }
 
 /// Moves a new window to where the user last left one of its app.
-fn recall(mut sf: Surface, placements: Vec<Placement>, taken: [(u32, u32)], top: u32, screen_width: u32, usable: u32) {
+fn recall(mut sf: Surface, placements: Vec<Placement>, taken: [(i32, i32)], top: u32, screen_width: u32, usable: u32) {
     if sf.dialog || sf.app_id.is_empty() { return }
     let title: u32 = if sf.decorated { TITLE } else { 0 }
     for i in 0..placements.len() {
@@ -350,8 +372,9 @@ fn recall(mut sf: Surface, placements: Vec<Placement>, taken: [(u32, u32)], top:
         // The screen may be smaller than when it was written down.
         sf.float_width = min(placements[i].width, screen_width)
         sf.float_height = min(placements[i].height, less(usable, top + title))
-        sf.float_x = min(placements[i].x, less(screen_width, 40))
-        sf.float_y = std.num.max(top + title, min(placements[i].y, less(usable, 40)))
+        sf.float_x = reachable_x(placements[i].x, sf.float_width, screen_width)
+        // Out of a side is fine, but a new window opens with its title bar in sight.
+        sf.float_y = std.num.max((top + title).to_i32(), std.num.min(placements[i].y, usable.to_i32() - KEEP_IN.to_i32()))
         if placements[i].maximized { sf.maximized = true }
         // A second window of the app goes a step aside.
         for place in taken {
@@ -383,7 +406,7 @@ fn drawn_area(sf: Surface) -> Area {
 fn content_of(sf: Surface) -> Area {
     let width = if sf.geometry_width > 0 { sf.geometry_width } else { sf.width }
     let height = if sf.geometry_height > 0 { sf.geometry_height } else { sf.height }
-    Area { x: sf.geometry_x, y: sf.geometry_y, width: min(width, less(sf.width, sf.geometry_x)), height: min(height, less(sf.height, sf.geometry_y)) }
+    Area { x: sf.geometry_x.to_i32(), y: sf.geometry_y.to_i32(), width: min(width, less(sf.width, sf.geometry_x)), height: min(height, less(sf.height, sf.geometry_y)) }
 }
 
 /// Copies `from`, a part of the surface, into `to`, stretched or shrunk to fit.
@@ -408,19 +431,19 @@ fn paint_scaled(sf: Surface, from: Area, to: Area, screen: Screen) needs { Sys, 
     let columns: Vec<u64> = []
     let line: Vec<u32> = []
     for x in 0..part.width.to_u64() {
-        columns.push(from.x.to_u64() + ((part.x - to.x).to_u64() + x) * step_x / 65536)
+        columns.push(from.x.to_u32().to_u64() + ((part.x - to.x).to_u32().to_u64() + x) * step_x / 65536)
         line.push(0)
     }
-    let built = from.y.to_u64() + from.height.to_u64()
+    let built = from.y.to_u32().to_u64() + from.height.to_u64()
     for y in 0..part.height {
-        let source = from.y.to_u64() + (part.y + y - to.y).to_u64() * step_y / 65536
+        let source = from.y.to_u32().to_u64() + ((part.y - to.y).to_u32() + y).to_u64() * step_y / 65536
         // Stretched rows repeat.
         if source != built {
             let start = source * sf.width.to_u64()
             for x in 0..line.len() { line[x] = pixels[start + columns[x]] }
             built = source
         }
-        let row = ((part.y + y) * screen.width + part.x).to_u64()
+        let row = index_of(screen, part.x, part.y + y.to_i32())
         if screen.alpha >= 256 && !skip_clear {
             let _ = Sys.copy_words(screen.pixels + row * 4, line.view_of())
         } else {
@@ -476,27 +499,27 @@ fn raise(mut clients: Vec<Client>, window: Target, mut top: u32) {
 
 /// Whether every pixel of `b` is in `a`.
 fn contains(a: Area, b: Area) -> bool {
-    b.x >= a.x && b.y >= a.y && b.x + b.width <= a.x + a.width && b.y + b.height <= a.y + a.height
+    b.x >= a.x && b.y >= a.y && right_of(b) <= right_of(a) && bottom_of(b) <= bottom_of(a)
 }
 
 /// The frame of a window: its border and title bar, and what shows through under the
 /// round corners of the app's area.
 fn paint_frame(sf: Surface, area: Area, focused: bool, hover: u32, skin: Skin, screen: Screen) needs { Sys, std.Unsafe } {
     let title: u32 = if sf.decorated { TITLE } else { 0 }
-    let frame = Area { x: less(area.x, BORDER), y: less(area.y, title + BORDER), width: area.width + BORDER * 2, height: area.height + title + BORDER * 2 }
+    let frame = Area { x: area.x - BORDER.to_i32(), y: area.y - (title + BORDER).to_i32(), width: area.width + BORDER * 2, height: area.height + title + BORDER * 2 }
     // The focused window's border is its rule, a step lighter.
     let edge = if focused { mix(skin.rule, skin.text, 35) & 0xffffff } else { skin.rule }
     let corner = skin.corners
     let inner = less(corner, BORDER)
-    let under = area.y + area.height
-    let low = less(under, inner)
+    let under = bottom_of(area)
+    let low = under - inner.to_i32()
     // The border and corners, not the middle: fading, the app's area must not tint.
     let strips: [Area; 6] = [
-        Area { x: frame.x, y: frame.y, width: frame.width, height: less(area.y, frame.y) }
-        Area { x: frame.x, y: area.y, width: BORDER, height: less(low, area.y) }
-        Area { x: area.x + area.width, y: area.y, width: BORDER, height: less(low, area.y) }
-        Area { x: frame.x, y: low, width: corner, height: less(under, low) }
-        Area { x: less(area.x + area.width, inner), y: low, width: corner, height: less(under, low) }
+        Area { x: frame.x, y: frame.y, width: frame.width, height: span(frame.y, area.y) }
+        Area { x: frame.x, y: area.y, width: BORDER, height: span(area.y, low) }
+        Area { x: right_of(area), y: area.y, width: BORDER, height: span(area.y, low) }
+        Area { x: frame.x, y: low, width: corner, height: span(low, under) }
+        Area { x: right_of(area) - inner.to_i32(), y: low, width: corner, height: span(low, under) }
         Area { x: frame.x, y: under, width: frame.width, height: BORDER }
     ]
     // Where the two bottom corners meet in a narrow window, the second is left out.
@@ -507,15 +530,15 @@ fn paint_frame(sf: Surface, area: Area, focused: bool, hover: u32, skin: Skin, s
     // An app with its own title bar gets its top corners cut as well.
     if !sf.decorated {
         let high = Area { x: area.x, y: area.y, width: inner, height: inner }
-        let other = Area { x: less(area.x + area.width, inner), y: area.y, width: inner, height: inner }
+        let other = Area { x: right_of(area) - inner.to_i32(), y: area.y, width: inner, height: inner }
         fill_rounded(screen, frame, corner, true, high, edge)
         fill_rounded(screen, frame, corner, true, other, edge)
         return
     }
-    let bar = Area { x: area.x, y: less(area.y, TITLE), width: area.width, height: TITLE }
+    let bar = Area { x: area.x, y: area.y - TITLE.to_i32(), width: area.width, height: TITLE }
     // Taller than the bar, so that only its top is round.
     fill_rounded(screen, Area { x: bar.x, y: bar.y, width: bar.width, height: TITLE + inner }, inner, true, bar, if focused { skin.bar } else { skin.bar_idle })
-    fill(screen, Area { x: area.x, y: less(area.y, 1), width: area.width, height: 1 }, skin.rule)
+    fill(screen, Area { x: area.x, y: area.y - 1, width: area.width, height: 1 }, skin.rule)
     draw_title(sf, area, focused, hover, skin, screen)
 }
 
@@ -533,8 +556,8 @@ fn paint_content(sf: Surface, screen: Screen) needs { Sys, std.Unsafe } {
     // The background shows only where the app drew less than the window.
     let wide = min(width, less(sf.width, sf.geometry_x))
     let tall = min(height, less(sf.height, sf.geometry_y))
-    fill(screen, Area { x: area.x + wide, y: area.y, width: width - wide, height: height }, BACKGROUND)
-    fill(screen, Area { x: area.x, y: area.y + tall, width: wide, height: height - tall }, BACKGROUND)
+    fill(screen, Area { x: area.x + wide.to_i32(), y: area.y, width: width - wide, height: height }, BACKGROUND)
+    fill(screen, Area { x: area.x, y: area.y + tall.to_i32(), width: wide, height: height - tall }, BACKGROUND)
     paint(sf, area, sf.geometry_x, sf.geometry_y, screen)
 }
 
@@ -574,14 +597,14 @@ fn set_clear_pixel(screen: Screen, at: u64, pixel: u32) needs { Sys, std.Unsafe 
 }
 
 /// One pixel, `cover` out of 256.
-fn blend(screen: Screen, x: u32, y: u32, color: u32, cover: u32) needs { Sys, std.Unsafe } {
+fn blend(screen: Screen, x: i32, y: i32, color: u32, cover: u32) needs { Sys, std.Unsafe } {
     let part = visible_part(screen, Area { x: x, y: y, width: 1, height: 1 })
     if part.width == 0 || part.height == 0 || cover == 0 { return }
     if screen.gpu != 0 {
         gpu_fill(screen, part, color, cover * screen.alpha / 256)
         return
     }
-    set_pixel(screen, (part.y * screen.width + part.x).to_u64(), color, cover * screen.alpha / 256)
+    set_pixel(screen, index_of(screen, part.x, part.y), color, cover * screen.alpha / 256)
 }
 
 fn fill(screen: Screen, area: Area, color: u32) needs { Sys, std.Unsafe } {
@@ -591,8 +614,8 @@ fn fill(screen: Screen, area: Area, color: u32) needs { Sys, std.Unsafe } {
         gpu_fill(screen, part, color, screen.alpha)
         return
     }
-    for y in part.y..(part.y + part.height) {
-        let first = (y * screen.width + part.x).to_u64()
+    for y in part.y..bottom_of(part) {
+        let first = index_of(screen, part.x, y)
         if screen.alpha >= 256 {
             let _ = Sys.set_words(screen.pixels + first * 4, color, part.width.to_u64())
         } else {
@@ -610,13 +633,13 @@ fn paint(sf: Surface, area: Area, from_x: u32, from_y: u32, screen: Screen) need
     // format with no alpha, so theirs are always copied.
     let skip_clear = sf.role != 0 && sf.see_through
     if screen.gpu != 0 {
-        gpu_surface(screen, sf, part, ((from_x + part.x - area.x).to_f32(), (from_y + part.y - area.y).to_f32(), part.width.to_f32(), part.height.to_f32()), skip_clear)
+        gpu_surface(screen, sf, part, ((from_x + (part.x - area.x).to_u32()).to_f32(), (from_y + (part.y - area.y).to_u32()).to_f32(), part.width.to_f32(), part.height.to_f32()), skip_clear)
         return
     }
     let pixels: [u32] = sf.pixels.view_of()
     for y in 0..part.height {
-        let row = ((part.y + y) * screen.width + part.x).to_u64()
-        let from = ((from_y + part.y - area.y + y) * sf.width + from_x + part.x - area.x).to_u64()
+        let row = index_of(screen, part.x, part.y + y.to_i32())
+        let from = ((from_y + (part.y - area.y).to_u32() + y) * sf.width + from_x + (part.x - area.x).to_u32()).to_u64()
         let line = pixels[from..from + part.width.to_u64()]
         if screen.alpha >= 256 && !skip_clear {
             let _ = Sys.copy_words(screen.pixels + row * 4, line)
@@ -635,10 +658,10 @@ fn paint(sf: Surface, area: Area, from_x: u32, from_y: u32, screen: Screen) need
 
 test "one window fills the space and more share it" {
     assert tile(0, 1, 30, 960, 540).width == 960 - GAP * 2
-    assert tile(0, 1, 30, 960, 540).y == 30 + GAP
+    assert tile(0, 1, 30, 960, 540).y == 30 + GAP.to_i32()
     assert tile(0, 2, 30, 960, 540).width == 960 / 2 - GAP * 2
-    assert tile(1, 2, 30, 960, 540).x == 960 / 2 + GAP
-    assert tile(2, 3, 30, 960, 540).y == 30 + (540 - 30) / 2 + GAP
+    assert tile(1, 2, 30, 960, 540).x == 960 / 2 + GAP.to_i32()
+    assert tile(2, 3, 30, 960, 540).y == 30 + (540 - 30) / 2 + GAP.to_i32()
 }
 
 test "the bar spans the top and pushes the rest down" {

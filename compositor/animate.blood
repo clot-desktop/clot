@@ -60,14 +60,14 @@ fn shape(sf: Surface) -> u32 {
 
 /// Where a minimized window goes: the middle of the bottom edge, where the dock is.
 fn dock_spot(width: u32, height: u32) -> Area {
-    Area { x: less(width / 2, 48), y: less(height, 40), width: 96, height: 24 }
+    Area { x: less(width / 2, 48).to_i32(), y: less(height, 40).to_i32(), width: 96, height: 24 }
 }
 
 /// An area `scale` out of 256 of the size of `area`, around the same middle.
 fn scaled_down(area: Area, scale: u32) -> Area {
     let width = area.width * scale / 256
     let height = area.height * scale / 256
-    Area { x: area.x + (area.width - width) / 2, y: area.y + (area.height - height) / 2, width: width, height: height }
+    Area { x: area.x + ((area.width - width) / 2).to_i32(), y: area.y + ((area.height - height) / 2).to_i32(), width: width, height: height }
 }
 
 /// Decides where a window's content is drawn this frame: `drawn` stays empty while that is

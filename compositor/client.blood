@@ -580,7 +580,7 @@ fn commit(mut sf: Surface, mut out: std.bytes.Bytes, gpu: Gpu, buffers: Map<u32,
 fn damaged(a: [u32]) -> Area {
     let x: u32 = if a[0] >= 0x80000000 { 0 } else { min(a[0], 8192) }
     let y: u32 = if a[1] >= 0x80000000 { 0 } else { min(a[1], 8192) }
-    Area { x: x, y: y, width: min(a[2], 8192), height: min(a[3], 8192) }
+    Area { x: x.to_i32(), y: y.to_i32(), width: min(a[2], 8192), height: min(a[3], 8192) }
 }
 
 /// Makes our copy of the surface the buffer's size and says which part of it to take: the
@@ -612,9 +612,11 @@ fn copy_pixels(mut sf: Surface, source: u64, buffer: Buffer) needs { Sys, std.Un
     if part.width == 0 || part.height == 0 { return }
     let start = source + buffer.offset.to_u64()
     let to = Sys.address_of(mut sf.pixels.view_of_mut(), 0)
-    for y in part.y..(part.y + part.height) {
-        let from = start + y.to_u64() * buffer.stride.to_u64() + part.x.to_u64() * 4
-        let _ = Sys.copy(to + (y * sf.width + part.x).to_u64() * 4, from, part.width.to_u64() * 4)
+    // What a surface is damaged in is never left of it or above it.
+    let left = part.x.to_u32()
+    for y in part.y.to_u32()..bottom_of(part).to_u32() {
+        let from = start + y.to_u64() * buffer.stride.to_u64() + left.to_u64() * 4
+        let _ = Sys.copy(to + (y * sf.width + left).to_u64() * 4, from, part.width.to_u64() * 4)
     }
     look_through(mut sf, part)
 }
@@ -640,8 +642,8 @@ fn look_through(mut sf: Surface, part: Area) {
 
 /// Whether some pixel in `part` is fully transparent.
 fn has_clear(pixels: [u32], width: u32, part: Area) -> bool {
-    for y in part.y..(part.y + part.height) {
-        let first = (y * width + part.x).to_u64()
+    for y in part.y.to_u32()..bottom_of(part).to_u32() {
+        let first = (y * width + part.x.to_u32()).to_u64()
         for pixel in pixels[first..first + part.width.to_u64()] {
             if pixel < 0x01000000 { return true }
         }

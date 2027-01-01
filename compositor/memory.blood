@@ -4,8 +4,8 @@ namespace wm
 /// The last place and size the user gave a window of an app.
 struct Placement {
     app: str
-    x: u32
-    y: u32
+    x: i32
+    y: i32
     width: u32
     height: u32
     maximized: bool
@@ -23,8 +23,8 @@ fn parse_placements(text: str) -> Vec<Placement> {
             app.push(parts[i])
         }
         try {
-            let x = std.num.parse_u64(parts[0])?.to_u32()
-            let y = std.num.parse_u64(parts[1])?.to_u32()
+            let x = std.num.parse_i64(parts[0])?.to_i32()
+            let y = std.num.parse_i64(parts[1])?.to_i32()
             let width = std.num.parse_u64(parts[2])?.to_u32()
             let height = std.num.parse_u64(parts[3])?.to_u32()
             found.push(Placement { app: app.clone(), x: x, y: y, width: width, height: height, maximized: parts[4] == "1" })
@@ -106,6 +106,10 @@ test "placements survive being written and read" {
     assert list[0].maximized && list[0].width == 300
     assert list[1].app == "an app" && !list[1].maximized
     assert parse_placements(placements_text(list)).len() == 2
+    // Left partly off the screen.
+    let out = parse_placements("-40 -7 300 200 0 konsole\n")
+    assert out.len() == 1 && out[0].x == -40 && out[0].y == -7
+    assert parse_placements(placements_text(out))[0].x == -40
 }
 
 test "a new window takes its app's place, a dialog does not" {
@@ -114,7 +118,7 @@ test "a new window takes its app's place, a dialog does not" {
     place_new(mut sf, 30, 960, 540)
     recall(mut sf, placements, [], 30, 960, 540)
     assert sf.float_x == 200 && sf.float_width == 400 && !sf.maximized
-    let taken: Vec<(u32, u32)> = [(200, 150)]
+    let taken: Vec<(i32, i32)> = [(200, 150)]
     recall(mut sf, placements, taken, 30, 960, 540)
     assert sf.float_x == 232
     let dialog = Surface { id: 3, toplevel: 4, order: 2, app_id: "konsole", dialog: true, frames: [], pixels: [] }
@@ -122,4 +126,8 @@ test "a new window takes its app's place, a dialog does not" {
     let before = dialog.float_x
     recall(mut dialog, placements, [], 30, 960, 540)
     assert dialog.float_x == before
+    // Left partly out of a side, it opens there again.
+    let pushed = parse_placements("-150 200 400 300 0 konsole\n")
+    recall(mut sf, pushed, [], 30, 960, 540)
+    assert sf.float_x == -150 && sf.float_y == 200
 }

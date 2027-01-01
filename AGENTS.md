@@ -124,6 +124,9 @@ which produces an `EVENT_TICK`.
 - GTK4 crashes with `VK_ERROR_SURFACE_LOST_KHR` without `linux-dmabuf`: run it with
   `GSK_RENDERER=cairo GDK_DISABLE=vulkan,gl`.
 - A window has its `order` before it draws; focus must look at mapped windows only.
+- Window positions are signed: a window may be pushed out of any side, keeping 40 px in.
+  Turn one into `u32` only after clipping it to the screen or the surface. `nothing()` is
+  at 0,0, so check `is_empty` before subtracting from an area.
 - Ids the server creates (task handles, data offers) start at `0xff000000`, count up and get
   no `delete_id`.
 - Testing menus: `WM_CLICK` on an app's menu button. Testing the clipboard: two small GTK4

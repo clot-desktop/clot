@@ -59,10 +59,10 @@ fn gpu_copy(from: u32, to: u32, rects: Vec<Area>) needs { Sys } {
     Sys.gl_bind_framebuffer(0x8CA8, from)
     Sys.gl_bind_framebuffer(0x8CA9, to)
     for r in rects {
-        let left = r.x.to_i32()
-        let top = r.y.to_i32()
-        let right = (r.x + r.width).to_i32()
-        let bottom = (r.y + r.height).to_i32()
+        let left = r.x
+        let top = r.y
+        let right = right_of(r)
+        let bottom = bottom_of(r)
         // GL_COLOR_BUFFER_BIT and GL_NEAREST
         Sys.gl_blit(left, top, right, bottom, left, top, right, bottom, 0x4000, 0x2600)
     }

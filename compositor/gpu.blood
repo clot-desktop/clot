@@ -246,5 +246,5 @@ fn read_image(gpu: Gpu, image: Image, part: Area, to: u64, row: u32) needs { Gl,
     // GL_PACK_ROW_LENGTH
     Gl.pixel_store(0x0D02, row.to_i32())
     // GL_BGRA_EXT and GL_UNSIGNED_BYTE: the order we compose in.
-    Gl.read_pixels(part.x.to_i32(), part.y.to_i32(), part.width.to_i32(), part.height.to_i32(), 0x80E1, 0x1401, to + (part.y * row + part.x).to_u64() * 4)
+    Gl.read_pixels(part.x, part.y, part.width.to_i32(), part.height.to_i32(), 0x80E1, 0x1401, to + (part.y.to_u32() * row + part.x.to_u32()).to_u64() * 4)
 }
